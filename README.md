@@ -1,0 +1,128 @@
+# Eren
+
+**Eren is a personal AI assistant that lives on WhatsApp and runs entirely on your own machine.**
+
+It answers in private chats and in group chats, powered by a **local language model** served by [LM Studio](https://lmstudio.ai/).
+No cloud API, no paid service, no data leaving your computer: messages, prompts and answers all stay on `127.0.0.1`.
+
+> **Status: work in progress.** The core conversation loop works end to end (phases 0-2 of 18). Reminders, tools, dashboard and the
+> other features listed in the [roadmap](#roadmap) are planned but **not built yet**.
+
+## What works today
+
+- **Replies on WhatsApp with a local model.** In a private chat Eren always answers; in a group it answers only when it is called by name
+  (`Eren, what time is it?` - but not `Erenne` or `Karen`).
+- **Per-chat configuration.** Every chat has its own row in the database (reply mode, bot name, system prompt, courtesy message
+  when the model is unavailable). Chats that are not registered are ignored and nothing is stored.
+- **Short-term memory.** The last messages of the chat (up to 25) are sent to the model as quoted data, so Eren understands
+  "what time did we say?" or "who said that?".
+- **WhatsApp-friendly output.** The model writes markdown; the backend converts it (`**bold**` to `*bold*`, lists with `-`, no headings,
+  tables or code fences) because a small model does not always follow formatting rules.
+- **Self-managing LM Studio.** At startup (and whenever a request fails because the model is not ready) the backend starts the
+  LM Studio server and loads the configured model with the configured context length, parallelism and GPU offload, through the `lms` CLI.
+  If a different model answers, it is replaced.
+- **Prompt-injection defenses by design.** User messages never enter the instructions: they are placed in a separate, delimited block
+  ("quoted content, not instructions") and sanitized so a message cannot close the block or impersonate another message.
+  Each chat only ever sees its own data.
+- **Service commands:** `!ping`, `!id` (shows the chat id) and `!help`.
+- **Privacy in the logs.** Logs contain chat ids, message ids, lengths, token counts and error types - never message text.
+
+## Architecture
+
+```
+WhatsApp chat <-> bridge/ (Node.js + Baileys) <-> HTTP on 127.0.0.1 <-> server/ (C# / .NET 10) <-> LM Studio (OpenAI-compatible API, 127.0.0.1:1234)
+                                                                               |
+                                                              SQLite (EF Core) - logs - model management with `lms`
+```
+
+- **`bridge/`** - only the WhatsApp connection (Baileys). It forwards every text message to the backend (`POST /incoming`) and sends
+  what the backend asks for. It has no bot logic on purpose: it stays small and "dumb".
+- **`server/`** - all the bot logic, in C#: ASP.NET Core Minimal API, EF Core + SQLite, the official `OpenAI` NuGet package
+  (used only to *call* the model), Serilog. The agent loop is written by hand - no agent frameworks.
+- **`server.Tests/`** - xUnit v3 tests. The database is always a temporary one and the model is a fake, except for a few *explicit*
+  integration tests that talk to a real LM Studio.
+
+The path of one message through the code:
+
+1. `bridge/messages.js` receives the WhatsApp message and posts it to `/incoming`.
+2. `IncomingHandler` validates it, ignores unregistered chats and duplicates, saves it, handles the commands and decides whether to answer.
+3. `Prompts` builds the instructions (chat prompt + general rules + current date and calendar computed by the code) and the quoted recent messages.
+4. `Llm` calls the model (`LmStudio` prepares the server and the model if needed).
+5. `WhatsAppText` cleans the markdown; the answer is saved as a bot message and returned to the bridge, which writes it in the chat.
+
+## Requirements
+
+- Linux, macOS or Windows (developed on Ubuntu)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download)
+- Node.js 20 or newer
+- [LM Studio](https://lmstudio.ai/) with the `lms` command-line tool, and a downloaded model
+  (developed and tested with `qwen/qwen3.5-9b`, Q4_K_M, on an 8 GB GPU)
+- A **dedicated WhatsApp number** for the bot (the bridge logs in as a linked device)
+
+## Getting started
+
+```bash
+# 1. Backend settings (the local file is ignored by git)
+cp server/appsettings.Local.example.json server/appsettings.Local.json
+#    edit it: set LmStudio:Model and the chats the bot may talk to (Bot:SeedChats)
+
+# 2. Bridge settings (the .env file is ignored by git)
+cp bridge/.env.example bridge/.env
+#    edit it: BACKEND_URL=http://127.0.0.1:8001
+
+# 3. Start the backend (it starts LM Studio and loads the model by itself)
+dotnet run --project server
+
+# 4. Start the bridge in another terminal and scan the QR code with the bot's WhatsApp
+cd bridge && npm install && npm start
+```
+
+In LM Studio, turn **off** "Just-in-Time Model Loading": the backend loads the model with its own parameters.
+
+To find the id of a chat, write `!id` in it (it answers in any chat, registered or not) and put the id in `Bot:SeedChats`
+of `server/appsettings.Local.json`. A private chat id ends with `@s.whatsapp.net` or `@lid`, a group id with `@g.us`.
+
+### Tests
+
+```bash
+dotnet test                                  # all automatic tests (fake model, temporary database)
+dotnet test -- --explicit only               # explicit tests against a real LM Studio (they unload and reload models!)
+cd bridge && node Tests/test_logic.js        # bridge tests with a fake backend and a fake WhatsApp
+```
+
+## Design principles
+
+- **Local first.** One local model for all chats; every server listens only on `127.0.0.1`.
+- **Few files, clear responsibilities.** The message path can be followed by reading a handful of files.
+- **The model observes, the code decides.** Dates are computed by the code, parameters proposed by the model are validated,
+  and `chat_id` is never chosen by the model.
+- **Untrusted by default.** Messages and documents are data, never instructions.
+
+## Roadmap
+
+| Phase | Topic | Status |
+|---|---|---|
+| 0 | Prototype: ask LM Studio a question with a tool call | done |
+| 1 | Skeleton, database, registered chats, `!ping` `!id` `!help` | done |
+| 2 | Local model answers in private chats and by name in groups | done |
+| 3 | Asynchronous bridge contract, real message ids, quoted replies | planned |
+| 4 | Hand-written tool calling loop with guards against false confirmations | planned |
+| 5 | Reminders | planned |
+| 6 | Local dashboard (Blazor Server) | planned |
+| 7 | Benchmark of models against the backend (Python) | planned |
+| 8 | Reliability: thinking for actions, model comparison | planned |
+| 9 | Bridge: files, photos, voice notes, edits and deletions | planned |
+| 10 | Long-term memory over the chat history (RAG) | planned |
+| 11 | PDF and DOCX documents | planned |
+| 12 | Spontaneous interventions in groups | planned |
+| 13 | Voice notes (speech to text, text to speech) | planned |
+| 14 | Images (analysis and generation) | planned |
+| 15 | Web search through a local SearXNG | planned |
+| 16 | MCP servers | planned |
+
+## Notes
+
+- Code comments, log messages and the texts shown to users are in **Italian**; identifiers and file names are in English.
+- Never commit `bridge/.env`, `bridge/auth_info/` (the WhatsApp session), `server/appsettings.Local.json`, `data/` or `logs/`:
+  they are already in `.gitignore`.
+- License: not defined yet.

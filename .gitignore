@@ -1,0 +1,29 @@
+# Segreti e impostazioni locali (restano solo i file *.example)
+.env
+appsettings.Local.json
+bridge/auth_info/
+
+# Dati e log di esecuzione
+data/
+logs/
+**/Tests/logs/
+benchmark/logs/
+
+# Cartelle di build e dipendenze
+bin/
+obj/
+node_modules/
+.venv/
+
+# Editor
+.vs/
+.idea/
+
+# Prototipo della fase 0 (provvisorio: si cancella a fine fase 1)
+prototype/
+
+#docs
+docs/
+
+# Istruzioni per l'assistente AI (restano solo sul computer locale)
+CLAUDE.md
