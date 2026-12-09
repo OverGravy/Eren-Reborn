@@ -5,7 +5,7 @@
 It answers in private chats and in group chats, powered by a **local language model** served by [LM Studio](https://lmstudio.ai/).
 No cloud API, no paid service, no data leaving your computer: messages, prompts and answers all stay on `127.0.0.1`.
 
-> **Status: work in progress.** The core conversation loop works end to end (phases 0-2 of 18). Reminders, tools, dashboard and the
+> **Status: work in progress.** The core conversation loop works end to end (phases 0-3 of 18). Reminders, tools, dashboard and the
 > other features listed in the [roadmap](#roadmap) are planned but **not built yet**.
 
 ## What works today
@@ -15,7 +15,11 @@ No cloud API, no paid service, no data leaving your computer: messages, prompts 
 - **Per-chat configuration.** Every chat has its own row in the database (reply mode, bot name, system prompt, courtesy message
   when the model is unavailable). Chats that are not registered are ignored and nothing is stored.
 - **Short-term memory.** The last messages of the chat (up to 25) are sent to the model as quoted data, so Eren understands
-  "what time did we say?" or "who said that?".
+  "what time did we say?" or "who said that?". When someone replies to a message, the model sees which one.
+- **Asynchronous by design.** The backend answers the bridge immediately and puts the work in a queue; a single worker (there is one GPU)
+  asks the model, then sends the answer back through the bridge. A slow answer never blocks the bridge, and a full queue gets a courtesy message.
+- **Quoted replies, decided by the code.** In groups Eren quotes the message it answers; in private chats only when newer messages arrived
+  in the meantime (so a quick "hi, how are you?" is not quoted).
 - **WhatsApp-friendly output.** The model writes markdown; the backend converts it (`**bold**` to `*bold*`, lists with `-`, no headings,
   tables or code fences) because a small model does not always follow formatting rules.
 - **Self-managing LM Studio.** At startup (and whenever a request fails because the model is not ready) the backend starts the
@@ -46,9 +50,12 @@ The path of one message through the code:
 
 1. `bridge/messages.js` receives the WhatsApp message and posts it to `/incoming`.
 2. `IncomingHandler` validates it, ignores unregistered chats and duplicates, saves it, handles the commands and decides whether to answer.
-3. `Prompts` builds the instructions (chat prompt + general rules + current date and calendar computed by the code) and the quoted recent messages.
+   If the model must answer, it puts a job in the queue and replies `{"reply": null}` right away.
+3. `ReplyWorker` takes one job at a time. `Prompts` builds the instructions (chat prompt + general rules + current date and calendar computed
+   by the code) and the quoted recent messages.
 4. `Llm` calls the model (`LmStudio` prepares the server and the model if needed).
-5. `WhatsAppText` cleans the markdown; the answer is saved as a bot message and returned to the bridge, which writes it in the chat.
+5. `WhatsAppText` cleans the markdown, the code decides whether to quote, `BridgeClient` sends the answer through the bridge (`POST /send`)
+   and the answer is saved with the real WhatsApp message id.
 
 ## Requirements
 
@@ -105,7 +112,7 @@ cd bridge && node Tests/test_logic.js        # bridge tests with a fake backend 
 | 0 | Prototype: ask LM Studio a question with a tool call | done |
 | 1 | Skeleton, database, registered chats, `!ping` `!id` `!help` | done |
 | 2 | Local model answers in private chats and by name in groups | done |
-| 3 | Asynchronous bridge contract, real message ids, quoted replies | planned |
+| 3 | Asynchronous bridge contract (queue and worker), real message ids, quoted replies | done |
 | 4 | Hand-written tool calling loop with guards against false confirmations | planned |
 | 5 | Reminders | planned |
 | 6 | Local dashboard (Blazor Server) | planned |

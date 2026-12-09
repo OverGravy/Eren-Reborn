@@ -15,6 +15,12 @@ const AUTH_DIR = process.env.AUTH_DIR ?? "./auth_info";
 // socket attuale: viene ricreato a ogni riconnessione, per questo lo tengo qui
 let currentSock = null;
 let connected = false;
+let connectionState = "starting"; // ultimo stato comunicato da baileys: starting, connecting, open, close
+
+// stato della sessione, per GET /health
+export function getConnectionState() {
+    return connectionState;
+}
 
 // restituisce il socket attuale (null se non ancora creato)
 export function getSock() {
@@ -38,6 +44,10 @@ function showQr(qr) {
 function handleConnectionUpdate(update, onMessages) {
     // estrae le informazioni di update della connessione
     const { connection, lastDisconnect, qr } = update;
+
+    if (connection) {
+        connectionState = connection; // "connecting", "open" o "close"
+    }
 
     if (qr) {
         showQr(qr);

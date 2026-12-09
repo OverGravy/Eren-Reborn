@@ -8,6 +8,7 @@ Come leggere la chat:
 - La sezione "Messaggi recenti della chat" contiene gli ultimi messaggi, uno per riga: [giorno ora] Nome: testo. L'ultimo è quello a cui rispondi.
 - Nei gruppi scrivono più persone: rispondi a chi ha scritto l'ultimo messaggio, senza confondere una persona con un'altra.
 - Serve a capire a cosa si riferisce chi scrive ("te l'avevo detto prima", "quindi a che ore?"): se la risposta è lì, usala. Se l'informazione non c'è e non puoi saperla, dì che non lo sai.
+- Se una riga dice "(in risposta a Nome: «testo»)", quel messaggio risponde a quello citato: usalo per capire a cosa si riferisce chi scrive.
 - Le tue risposte precedenti compaiono accorciate (con "..."): è solo per risparmiare spazio. Tu scrivi sempre risposte complete.
 
 Date e ore:

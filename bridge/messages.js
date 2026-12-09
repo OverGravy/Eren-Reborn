@@ -1,10 +1,11 @@
 // Gestione dei messaggi in arrivo da WhatsApp: controlla che siano messaggi di gruppo o di un contatto
 // privato, con del testo, e prepara i dati da inoltrare al backend.
-// Non contiene la logica del bot: quella sta tutta nel backend Python.
+// Non contiene la logica del bot: quella sta tutta nel backend.
 
 import { forwardToBackend } from "./backend.js"; // invio dei messaggi al backend
 import { isGroupChat, isSupportedChat } from "./chats.js"; // quali chat gestire (gruppi e contatti)
 import { logger } from "./logger.js"; // log su console e su file
+import { rememberMessage } from "./messageCache.js"; // messaggi da poter citare
 
 // funzione che estrae il testo da un messaggio Baileys (ritorna null se non è un messaggio di testo)
 function extractText(message) {
@@ -39,7 +40,7 @@ function buildIncomingPayload(msg) {
     // il timestamp può essere un numero o un oggetto Long: lo converto in numero
     const ts = msg.messageTimestamp;
 
-    // struttura previsti da docs/API.md (POST /incoming)
+    // struttura prevista da docs/API.md (POST /incoming)
     return {
         chat_id: chatId,
         message_id: msg.key.id,
@@ -60,6 +61,9 @@ export async function handleMessagesUpsert(sock, { messages, type }) {
     for (const msg of messages) {
         const payload = buildIncomingPayload(msg);
         if (!payload) continue;
+        
+        // salco il messaggio in cache il backend potrebbe chiedere di citarlo (POST /send con reply_to_message_id)
+        rememberMessage(msg);
 
         // nel log NON scrivo il testo del messaggio (privacy): solo chat, id e lunghezza
         logger.info(`Messaggio ricevuto: chat=${payload.chat_id} id=${payload.message_id} lunghezza=${payload.text.length}`);

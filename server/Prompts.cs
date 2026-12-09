@@ -7,7 +7,7 @@ using System.Text;
 namespace Eren.Server;
 
 /// <summary>Un messaggio recente già pronto per il prompt: chi lo ha scritto (per i messaggi del bot, il nome del bot), testo, ora.</summary>
-public sealed record RecentMessage(string Sender, string Text, bool FromBot, long Timestamp);
+public sealed record RecentMessage(string Sender, string Text, bool FromBot, long Timestamp, string? ReplyToSender = null, string? ReplyToText = null);
 
 public sealed class Prompts
 {
@@ -96,7 +96,13 @@ public sealed class Prompts
         var time = TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(message.Timestamp), Rome).ToString("dd/MM HH:mm", Italian);
         var sender = Neutralize(message.Sender);
         var text = Neutralize(Truncate(message.Text.Trim(), message.FromBot ? MaxBotChars : MaxMessageChars));
-        return $"[{time}] {sender}: {text}";
+        // se un utente risponde citando un messaggio, il modello vede quale (accorciato come le vecchie risposte del bot).
+        // Per i messaggi del bot non si mostra: le sue risposte citano quasi sempre il messaggio che le ha causate e sarebbe solo spazio sprecato
+        var quote = message.FromBot || message.ReplyToText is null
+            ? ""
+            : $" (in risposta a {Neutralize(message.ReplyToSender ?? "Utente")}: «{Neutralize(Truncate(message.ReplyToText.Trim(), MaxBotChars))}»)";
+
+        return $"[{time}] {sender}{quote}: {text}";
     }
     private static string Truncate(string text, int max) => text.Length <= max ? text : text[..max].TrimEnd() + "...";
 

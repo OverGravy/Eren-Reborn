@@ -1,5 +1,9 @@
-// Il contratto con il bridge: i record di POST /incoming e il riconoscimento dei chat_id.
-// Il client per POST /send e GET /health arriva nella fase 3 della roadmap (docs/ROADMAP_V2.md).
+// Il contratto con il bridge: i record di POST /incoming, il riconoscimento dei chat_id e il client per POST /send (docs/API.md).
+
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace Eren.Server;
 
 /// <summary>Un messaggio inoltrato dal bridge (POST /incoming). Nel JSON i nomi sono in snake_case (chat_id...).</summary>
@@ -28,4 +32,72 @@ public static class ChatIds
     private static bool HasSuffix(string chatId, string suffix) =>
         chatId.Length > suffix.Length && chatId.EndsWith(suffix, StringComparison.Ordinal);
 
+}
+
+///<summary> il messaggio inviato: l'id vero di whatsaèè (null se il bridge non l'ha restituito) e se è partito da una citazione 
+/// </summary>
+public sealed record SentMessage(string? MessageId, bool Quoted);
+
+/// <summary>L'invio al bridge non è riuscito (bridge spento o lento, WhatsApp non connesso, richiesta rifiutata). StatusCode è il codice HTTP, se c'è.</summary>
+public sealed class BridgeException(string message, int? statusCode = null, Exception? inner = null) : Exception(message, inner)
+{
+    public int? StatusCode { get; } = statusCode;
+}
+
+/// <summary>Chiama il bridge (POST /send) per inviare un messaggio su WhatsApp. È l'unico punto del backend che scrive verso il bridge.</summary>
+public sealed class BridgeClient(HttpClient http, ILogger<BridgeClient> logger)
+{
+    // nel JSON i nomi sono in snake_case (chat_id...); i campi null non si mandano (reply_to_message_id assente = nessuna citazione)
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    private sealed record SendRequest(string ChatId, string Text, string? ReplyToMessageId);
+
+    private sealed record SendResponse(bool Ok, string? MessageId, bool Quoted);
+
+    /// <summary>Invia un testo nella chat; replyToMessageId, se c'è, è il messaggio da citare. Errori: BridgeException.</summary>
+    public async Task<SentMessage> SendAsync(string chatId, string text, string? replyToMessageId = null, CancellationToken cancellation = default)
+    {
+        HttpResponseMessage response;
+
+        // mando al bridge quello da mandare a whatsapp
+        try
+        {
+            response = await http.PostAsJsonAsync("/send", new SendRequest(chatId, text, replyToMessageId), Json, cancellation);
+        }
+        catch (Exception error) when (error is HttpRequestException || (error is OperationCanceledException && !cancellation.IsCancellationRequested)) // tempo scaduto, non annullato da me
+        {
+            logger.LogWarning("Il bridge non risponde (chat {ChatId}): {ErrorType}", chatId, error.GetType().Name);
+            throw new BridgeException("Il bridge non risponde", inner: error);
+        }
+
+        using (response)
+        {
+            var status = (int)response.StatusCode;
+            if (!response.IsSuccessStatusCode)
+            {
+                // 503 = WhatsApp non connesso; 400 = richiesta rifiutata; 500 = invio fallito. Il testo non va mai nel log
+                logger.LogWarning("Il bridge ha rifiutato l'invio (chat {ChatId}): HTTP {Status}", chatId, status);
+                throw new BridgeException($"Il bridge ha risposto HTTP {status}", status);
+            }
+
+            SendResponse? body;
+            try
+            {
+                body = await response.Content.ReadFromJsonAsync<SendResponse>(Json, cancellation);
+            }
+            catch (JsonException error)
+            {
+                logger.LogWarning("Risposta del bridge non valida (chat {ChatId})", chatId);
+                throw new BridgeException("Risposta del bridge non valida", status, error);
+            }
+
+            var sent = new SentMessage(string.IsNullOrEmpty(body?.MessageId) ? null : body.MessageId, body?.Quoted ?? false);
+            logger.LogInformation("Messaggio inviato: chat={ChatId} id={MessageId} lunghezza={Length} citato={Quoted}", chatId, sent.MessageId, text.Length, sent.Quoted);
+            return sent;
+        }
+    }
 }

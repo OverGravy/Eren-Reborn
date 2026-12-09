@@ -105,6 +105,7 @@ async function run(name, { messages, type = "notify", backend, sendFails = false
 
 const { handleMessagesUpsert } = await import("../messages.js");
 const { logFilePath } = await import("../logger.js");
+const { findMessage } = await import("../messageCache.js");
 
 // ---------- le prove ----------
 await run("Messaggio di gruppo con risposta", {
@@ -245,12 +246,25 @@ await run("Invio in WhatsApp che fallisce", {
 
 await run("Più messaggi insieme", {
     messages: [makeMsg({ key: { remoteJid: GROUP, id: "A", fromMe: false, participant: SENDER } }),
-               makeMsg({ key: { remoteJid: "999@s.whatsapp.net", id: "X", fromMe: false } }),
+               makeMsg({ key: { remoteJid: "status@broadcast", id: "X", fromMe: false } }),
                makeMsg({ key: { remoteJid: GROUP, id: "B", fromMe: false, participant: SENDER } })],
     backend: () => ({ status: 200, body: { reply: "risposta" } }),
 }, () => {
     const ids = received.map((r) => r.body.message_id).join(",");
     check("elabora in ordine solo quelli di gruppo", ids === "A,B" && sent.length === 2, `ids=${ids} inviati=${sent.length}`);
+});
+
+await run("Un messaggio inoltrato finisce in cache e si può citare", {
+    messages: [makeMsg({ key: { remoteJid: GROUP, id: "CITA1", fromMe: false, participant: SENDER } })],
+}, () => {
+    const cached = findMessage(GROUP, "CITA1");
+    check("il messaggio ricevuto è in cache con l'oggetto completo", cached?.key?.id === "CITA1" && cached?.message?.conversation === "ciao bot", JSON.stringify(cached));
+});
+
+await run("Un messaggio ignorato non finisce in cache", {
+    messages: [makeMsg({ key: { remoteJid: "status@broadcast", id: "NOCACHE", fromMe: false } })],
+}, () => {
+    check("messaggio di una chat non supportata: non in cache", findMessage("status@broadcast", "NOCACHE") === null);
 });
 
 // ---------- privacy: il testo dei messaggi non deve essere nel log del bridge ----------

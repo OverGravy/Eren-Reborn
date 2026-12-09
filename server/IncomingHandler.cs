@@ -3,10 +3,11 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 
 namespace Eren.Server;
 
-public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, ILlm llm, Prompts prompts, ILogger<IncomingHandler> logger)
+public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, Channel<ReplyJob> queue, ILogger<IncomingHandler> logger)
 {
     // codice di SQLite per "esiste già una riga con questa chiave unica" (il doppione di chat + id messaggio)
     private const int SqliteUniqueViolation = 2067;
@@ -73,7 +74,16 @@ public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, ILlm ll
             return new BotReply();
         }
 
-        return await AnswerAsync(db, chat);
+        // si mette il lavoro in coda e si risponde SUBITO al bridge: la risposta del modello la invia poi il lavoratore (ReplyWorker) con POST /send.
+        // Coda piena: il lavoro non entra e va in chat la frase di cortesia (il messaggio resta comunque salvato)
+        if (!queue.Writer.TryWrite(new ReplyJob(chat.ChatId, message.MessageId)))
+        {
+            logger.LogWarning("Coda piena: messaggio non accodato (chat {ChatId}, id {MessageId})", message.ChatId, message.MessageId);
+            return new BotReply(chat.ErrorReply);
+        }
+
+        logger.LogInformation("Risposta accodata: chat={ChatId} id={MessageId}", message.ChatId, message.MessageId);
+        return new BotReply();
 
 
 
@@ -82,66 +92,6 @@ public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, ILlm ll
 
     /// <summary>Vero se il testo contiene il nome del bot come parola intera: "Eren, ..." sì, "Erenne" e "Karen" no (maiuscole ignorate).</summary>
     private static bool IsCalled(string text, string botName) => Regex.IsMatch(text, $@"(?<![\p{{L}}\p{{N}}_]){Regex.Escape(botName)}(?![\p{{L}}\p{{N}}_])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); // regex necessaria
-
-    /// <summary>
-    /// Costruisce il prompt con i messaggi recenti, chiede la risposta al modello, la pulisce per WhatsApp e la salva.
-    /// Se il modello non risponde va in chat SOLO la frase di cortesia della chat (mai il testo dell'errore) e non si salva.
-    /// </summary>
-    private async Task<BotReply> AnswerAsync(ErenDb db, Chat chat)
-    {
-        var recent = await LoadRecentAsync(db, chat);
-
-        string answer;
-
-        // quindi devo rispondere chiamo la completition sul modello
-        try
-        {
-            var reply = await llm.CompleteAsync(prompts.Build(chat, recent, DateTimeOffset.UtcNow), thinking: false);
-            answer = WhatsAppText.Clean(reply.Text);
-        }
-        catch (LlmException error)
-        {
-            logger.LogWarning("Il modello non ha risposto nella chat {ChatId}: {Message}", chat.ChatId, error.Message);
-            return new BotReply(chat.ErrorReply);
-        }
-
-        if (answer.Length == 0)
-        {
-            logger.LogWarning("Risposta vuota dopo la pulizia nella chat {ChatId}", chat.ChatId);
-            return new BotReply(chat.ErrorReply);
-        }
-
-        logger.LogInformation("Risposta pronta per la chat {ChatId}: lunghezza={Length}", chat.ChatId, answer.Length);
-        return await ReplyAsync(db, chat, answer);
-
-
-    }
-
-
-    /// <summary>Gli ultimi messaggi DI QUESTA CHAT (anche le risposte del bot), dal più vecchio al più recente, con il nome di chi li ha scritti.</summary>
-    private static async Task<List<RecentMessage>> LoadRecentAsync(ErenDb db, Chat chat)
-    {
-        // vado a prendere le rows nel db ci costruisco una lista di recentMessage
-        var rows = await db.Messages.AsNoTracking()
-           .Where(m => m.ChatId == chat.ChatId) // sempre filtrato per chat: una chat non vede mai i messaggi di un'altra
-           .OrderByDescending(m => m.Timestamp).ThenByDescending(m => m.Id)
-           .Take(Prompts.MaxMessages)
-           .Select(m => new
-           {
-               m.Body,
-               m.FromBot,
-               m.Timestamp,
-               SenderName = db.Senders.Where(s => s.SenderId == m.SenderId).Select(s => s.Name).FirstOrDefault(),
-           })
-           .ToListAsync();
-        rows.Reverse(); // dal più vecchio al più recente
-
-        return rows.Select(row => new RecentMessage(
-            row.FromBot ? chat.BotName : string.IsNullOrWhiteSpace(row.SenderName) ? "Utente" : row.SenderName,
-            row.Body, row.FromBot, row.Timestamp)).ToList();
-    }
-
-
 
     ///<summary> Salva il mittente (se nuovo col nome cambiato) e il messaggio. se torna FAlse il messaggio era già salvato
     private static async Task<bool> SaveMessageAsync(ErenDb db, IncomingMessage message)

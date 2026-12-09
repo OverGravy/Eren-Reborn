@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.EntityFrameworkCore;
 using Serilog;
 using Serilog.Events;
+using System.Threading.Channels;
 
 // Log di emergenza: serve se il server non riesce nemmeno ad avviarsi (per esempio una configurazione sbagliata)
 Log.Logger = new LoggerConfiguration().WriteTo.Console().CreateBootstrapLogger();
@@ -55,6 +56,22 @@ try
 
     //fabbrica di app web
     builder.WebHost.UseUrls("http://127.0.0.1:8001"); // 8001 in sviluppo, 8000 al passaggio dal vecchio backend
+
+    // il client per inviare messaggi al bridge: l'indirizzo e il tempo massimo vengono da Bridge:Url e Bridge:TimeoutSeconds
+    builder.Services.AddHttpClient<BridgeClient>((services, client) =>
+    {
+        var bridge = services.GetRequiredService<IOptions<BridgeSettings>>().Value;
+        client.BaseAddress = new Uri(bridge.Url);
+        client.Timeout = TimeSpan.FromSeconds(bridge.TimeoutSeconds);
+    });
+
+    // la coda dei lavori di risposta: /incoming ci mette un lavoro e risponde subito, il lavoratore li esegue uno alla volta (c'è una sola GPU)
+    builder.Services.AddSingleton(services => Channel.CreateBounded<ReplyJob>(new BoundedChannelOptions(services.GetRequiredService<IOptions<BotSettings>>().Value.QueueLimit)
+    {
+        FullMode = BoundedChannelFullMode.Wait, // con TryWrite: coda piena = scrittura rifiutata subito (non si blocca nessuno)
+        SingleReader = true,
+    }));
+    builder.Services.AddHostedService<ReplyWorker>();
     builder.Services.AddSingleton<IncomingHandler>();
     builder.Services.AddSingleton<LmStudio>();
     builder.Services.AddSingleton<ILlm, Llm>();

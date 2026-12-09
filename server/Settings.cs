@@ -8,10 +8,19 @@ using System.ComponentModel.DataAnnotations;
 namespace Eren.Server;
 
 /// <summary> Dove si trova il bridge (usato per inviare messaggi con POST /send). </summary>
-public sealed record BridgeSettings
+public sealed record BridgeSettings : IValidatableObject
 {
     [Required, Url]
     public string Url { get; init; } = "http://127.0.0.1:3001";
+
+    [Range(1, 60)]
+    public int TimeoutSeconds { get; init; } = 15; // attesa massima di una risposta da parte del bridge
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext context)
+    {
+        if (Uri.TryCreate(Url, UriKind.Absolute, out var uri) && !uri.IsLoopback)
+            yield return new ValidationResult("Bridge:Url deve essere un indirizzo locale (127.0.0.1 o localhost).");
+    }
 }
 
 
@@ -60,6 +69,9 @@ public sealed record BotSettings : IValidatableObject
 {
     public string? AdminChatId { get; init; }
     public string[] SeedChats { get; init; } = [];
+
+    [Range(1, 200)]
+    public int QueueLimit { get; init; } = 20; // lavori di risposta in attesa: oltre, i messaggi nuovi ricevono la frase di cortesia
 
     // Valori iniziali delle chat NUOVE: si copiano nella riga della chat alla creazione. Cambiarli non modifica le chat già create.
     [Required]

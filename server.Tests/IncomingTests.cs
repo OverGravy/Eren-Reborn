@@ -1,13 +1,16 @@
-// Test del percorso di un messaggio (POST /incoming): comandi, chat registrate o no, doppioni, salvataggio, chat_id non valido.
+// Test di POST /incoming: comandi, chat registrate o no, doppioni, salvataggio, chat_id non valido e quali messaggi finiscono in coda.
 // Ogni test avvia un server vero in memoria con un database TEMPORANEO (mai quello vero) e due chat registrate.
+// Il lavoratore delle risposte qui NON gira: i test guardano cosa entra in coda. Cosa succede dopo è in ReplyWorkerTests.
 
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Hosting;
 
 namespace Eren.Server.Tests;
 
@@ -22,14 +25,15 @@ public class IncomingTests : IAsyncLifetime
     private WebApplicationFactory<Program> _factory = null!;
     private HttpClient _client = null!;
 
-    private readonly FakeLlm _llm = new(); // il modello finto: i test non chiamano mai LM Studio
+    private Channel<ReplyJob> _queue = null!; // la coda dei lavori di risposta (la stessa del server)
 
     public ValueTask InitializeAsync()
     {
         _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
-            // al posto dell'Llm vero si usa quello finto (ConfigureTestServices passa per ultimo: vince sulla registrazione di Program.cs)
-            builder.ConfigureTestServices(services => services.AddSingleton<ILlm>(_llm));
+            // il lavoratore delle risposte non deve girare: i lavori restano in coda e il test li legge (ConfigureTestServices passa per ultimo)
+            builder.ConfigureTestServices(services =>
+                services.Remove(services.Single(d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(ReplyWorker))));
 
             // ConfigureAppConfiguration passa per ultimo: vince anche sul file appsettings.Local.json di chi sviluppa
             builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
@@ -39,9 +43,11 @@ public class IncomingTests : IAsyncLifetime
                 ["LmStudio:ManageLmStudio"] = "false", // i test non devono MAI lanciare il vero lms (scaricherebbe i modelli veri)
                 ["Bot:SeedChats:0"] = Group,
                 ["Bot:SeedChats:1"] = Private,
+                ["Bot:QueueLimit"] = "2", // coda piccola, per provare facilmente il caso "coda piena"
             }));
         });
         _client = _factory.CreateClient(); // avvia il server: migrazioni e chat iniziali
+        _queue = _factory.Services.GetRequiredService<Channel<ReplyJob>>();
         return ValueTask.CompletedTask;
     }
 
@@ -72,6 +78,15 @@ public class IncomingTests : IAsyncLifetime
 
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         return json.RootElement.GetProperty("reply").GetString();
+    }
+
+    /// <summary>I lavori che ci sono ora in coda (li toglie).</summary>
+    private List<ReplyJob> TakeJobs()
+    {
+        var jobs = new List<ReplyJob>();
+        while (_queue.Reader.TryRead(out var job))
+            jobs.Add(job);
+        return jobs;
     }
 
     /// <summary>Apre il database di prova e fa girare una lettura.</summary>
@@ -153,8 +168,7 @@ public class IncomingTests : IAsyncLifetime
         await PostAsync(Group, "m1", "ciao");
         await PostAsync(Private, "m1", "ciao");
 
-        // 2 messaggi dell'utente (il privato riceve anche una risposta del bot, che non conta)
-        Assert.Equal(2, await ReadDbAsync(db => db.Messages.CountAsync(m => !m.FromBot)));
+        Assert.Equal(2, await ReadDbAsync(db => db.Messages.CountAsync()));
     }
 
     [Fact]
@@ -191,24 +205,20 @@ public class IncomingTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task In_privato_il_modello_risponde_sempre_e_il_testo_e_pulito_per_WhatsApp()
+    public async Task In_privato_il_messaggio_si_salva_va_in_coda_e_la_risposta_di_incoming_e_vuota()
     {
-        _llm.Answer = _ => "**Ciao** Anna!";
+        Assert.Null(await PostAsync(Private, "m1", "come stai?")); // risposta immediata: il bridge non aspetta il modello
 
-        var reply = await PostAsync(Private, "m1", "come stai?");
-
-        Assert.Equal("*Ciao* Anna!", reply); // **x** -> *x*
-        var botMessage = await ReadDbAsync(db => db.Messages.SingleAsync(m => m.FromBot));
-        Assert.Equal("*Ciao* Anna!", botMessage.Body); // si salva il testo pulito, come è andato in chat
-        Assert.Single(_llm.Calls);
+        Assert.Equal([new ReplyJob(Private, "m1")], TakeJobs());
+        Assert.Equal(1, await ReadDbAsync(db => db.Messages.CountAsync(m => !m.FromBot)));
     }
 
     [Fact]
-    public async Task Nel_gruppo_senza_nome_il_modello_non_viene_chiamato_ma_il_messaggio_si_salva()
+    public async Task Nel_gruppo_senza_nome_nessun_lavoro_in_coda_ma_il_messaggio_si_salva()
     {
         Assert.Null(await PostAsync(Group, "m1", "che bella giornata"));
 
-        Assert.Empty(_llm.Calls);
+        Assert.Empty(TakeJobs());
         Assert.Equal(1, await ReadDbAsync(db => db.Messages.CountAsync()));
     }
 
@@ -217,10 +227,11 @@ public class IncomingTests : IAsyncLifetime
     [InlineData("ciao eren")]
     [InlineData("EREN!")]
     [InlineData("@Eren aiuto")]
-    public async Task Nel_gruppo_chiamato_per_nome_risponde(string text)
+    public async Task Nel_gruppo_chiamato_per_nome_il_lavoro_va_in_coda(string text)
     {
-        Assert.Equal("risposta finta", await PostAsync(Group, "m1", text));
-        Assert.Single(_llm.Calls);
+        Assert.Null(await PostAsync(Group, "m1", text));
+
+        Assert.Equal([new ReplyJob(Group, "m1")], TakeJobs());
     }
 
     [Theory]
@@ -230,82 +241,59 @@ public class IncomingTests : IAsyncLifetime
     public async Task Nel_gruppo_il_nome_deve_essere_una_parola_intera(string text)
     {
         Assert.Null(await PostAsync(Group, "m1", text));
-        Assert.Empty(_llm.Calls);
+
+        Assert.Empty(TakeJobs());
     }
 
     [Fact]
-    public async Task Il_modello_riceve_i_messaggi_della_chat_e_mai_quelli_di_un_altra()
-    {
-        await PostAsync(Private, "p1", "segreto-privato-123"); // un'altra chat registrata
-        await PostAsync(Group, "g1", "pranzo da Luigi", senderName: "Marco", senderId: "u2@lid");
-        await PostAsync(Group, "g2", "Eren, dove pranziamo?", senderName: "Anna");
-
-        var messages = _llm.Calls.Last();
-        var system = messages.Single(m => m.Role == LlmRole.System).Text;
-        var user = messages.Single(m => m.Role == LlmRole.User).Text;
-
-        Assert.Contains("Ti chiami Eren.", system);
-        Assert.Contains("Data e ora attuali (Europe/Rome)", system);
-        Assert.Contains("Marco: pranzo da Luigi", user);
-        Assert.Contains("Anna: Eren, dove pranziamo?", user);
-        Assert.DoesNotContain("segreto-privato-123", user);   // una chat non vede mai i dati di un'altra
-        Assert.DoesNotContain("segreto-privato-123", system);
-        Assert.DoesNotContain("pranzo da Luigi", system);     // i messaggi non entrano mai nelle istruzioni
-    }
-
-    [Fact]
-    public async Task Le_risposte_precedenti_del_bot_entrano_nel_contesto_con_il_nome_del_bot()
-    {
-        await PostAsync(Private, "m1", "uno");
-        await PostAsync(Private, "m2", "due");
-
-        var user = _llm.Calls.Last().Single(m => m.Role == LlmRole.User).Text;
-
-        Assert.Contains("Anna: uno", user);
-        Assert.Contains("Eren: risposta finta", user);
-        Assert.Contains("Anna: due", user);
-        Assert.True(user.IndexOf("Anna: uno", StringComparison.Ordinal) < user.IndexOf("Anna: due", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public async Task Se_il_modello_non_risponde_va_in_chat_solo_la_frase_di_cortesia()
-    {
-        _llm.Fail = true;
-        var errorReply = await ReadDbAsync(db => db.Chats.Where(c => c.ChatId == Private).Select(c => c.ErrorReply).SingleAsync());
-
-        var reply = await PostAsync(Private, "m1", "ciao");
-
-        Assert.Equal(errorReply, reply);
-        Assert.DoesNotContain("finto", reply); // il testo tecnico dell'errore non arriva mai in chat
-        Assert.Equal(0, await ReadDbAsync(db => db.Messages.CountAsync(m => m.FromBot))); // la frase di cortesia non è una risposta: non si salva
-        Assert.Equal(1, await ReadDbAsync(db => db.Messages.CountAsync(m => !m.FromBot))); // il messaggio dell'utente sì
-    }
-
-    [Fact]
-    public async Task Se_la_risposta_e_vuota_dopo_la_pulizia_va_in_chat_la_frase_di_cortesia()
-    {
-        _llm.Answer = _ => "---"; // una linea orizzontale: dopo la pulizia non resta nulla
-        var errorReply = await ReadDbAsync(db => db.Chats.Where(c => c.ChatId == Private).Select(c => c.ErrorReply).SingleAsync());
-
-        Assert.Equal(errorReply, await PostAsync(Private, "m1", "ciao"));
-    }
-
-    [Fact]
-    public async Task Un_messaggio_doppio_non_richiama_il_modello()
+    public async Task Un_messaggio_doppio_non_va_in_coda_due_volte()
     {
         await PostAsync(Private, "m1", "ciao");
         Assert.Null(await PostAsync(Private, "m1", "ciao"));
 
-        Assert.Single(_llm.Calls);
+        Assert.Single(TakeJobs());
     }
 
     [Fact]
-    public async Task I_comandi_non_chiamano_il_modello()
+    public async Task I_comandi_e_le_chat_non_registrate_non_vanno_in_coda()
     {
         await PostAsync(Private, "m1", "!help");
         await PostAsync(Private, "m2", "!ping");
+        await PostAsync(Unknown, "m3", "ciao");
 
-        Assert.Empty(_llm.Calls);
+        Assert.Empty(TakeJobs());
+    }
+
+    [Fact]
+    public async Task Con_la_coda_piena_va_in_chat_la_frase_di_cortesia_e_il_messaggio_resta_salvato()
+    {
+        var errorReply = await ReadDbAsync(db => db.Chats.Where(c => c.ChatId == Private).Select(c => c.ErrorReply).SingleAsync());
+
+        Assert.Null(await PostAsync(Private, "m1", "uno"));   // la coda del test ha posto per 2 lavori
+        Assert.Null(await PostAsync(Private, "m2", "due"));
+        Assert.Equal(errorReply, await PostAsync(Private, "m3", "tre")); // piena: risposta immediata con la frase di cortesia
+
+        Assert.Equal([new ReplyJob(Private, "m1"), new ReplyJob(Private, "m2")], TakeJobs()); // il terzo non è entrato
+        Assert.Equal(3, await ReadDbAsync(db => db.Messages.CountAsync())); // ma è salvato come tutti gli altri
+    }
+
+    [Fact]
+    public async Task Fatto_posto_in_coda_i_messaggi_tornano_ad_essere_accettati()
+    {
+        await PostAsync(Private, "m1", "uno");
+        await PostAsync(Private, "m2", "due");
+        TakeJobs(); // il lavoratore ne ha presi due
+
+        Assert.Null(await PostAsync(Private, "m3", "tre"));
+        Assert.Single(TakeJobs());
+    }
+
+    [Fact]
+    public void Il_server_sa_creare_il_client_del_bridge_con_indirizzo_e_tempo_delle_impostazioni()
+    {
+        var client = _factory.Services.GetRequiredService<BridgeClient>(); // se la registrazione in Program.cs è sbagliata, fallisce qui
+
+        Assert.NotNull(client);
     }
 
     [Fact]
@@ -313,21 +301,5 @@ public class IncomingTests : IAsyncLifetime
     {
         Assert.Null(await PostAsync("non-valido", "m1", "!help"));
         Assert.Equal(0, await ReadDbAsync(db => db.Messages.CountAsync()));
-    }
-}
-
-/// <summary>Il modello finto dei test: registra le chiamate e risponde con il testo deciso dal test (o fallisce).</summary>
-public sealed class FakeLlm : ILlm
-{
-    public List<IReadOnlyList<LlmMessage>> Calls { get; } = [];
-    public Func<IReadOnlyList<LlmMessage>, string> Answer { get; set; } = _ => "risposta finta";
-    public bool Fail { get; set; }
-
-    public Task<LlmReply> CompleteAsync(IReadOnlyList<LlmMessage> messages, bool thinking, CancellationToken cancellation = default)
-    {
-        Calls.Add(messages);
-        if (Fail)
-            throw new LlmException("errore finto del modello");
-        return Task.FromResult(new LlmReply(Answer(messages), 5, TimeSpan.FromMilliseconds(1)));
     }
 }
