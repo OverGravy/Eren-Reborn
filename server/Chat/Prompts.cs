@@ -3,13 +3,15 @@
 
 using System.Globalization;
 using System.Text;
+using Eren.Server.Tools;
 
 namespace Eren.Server;
 
 /// <summary>Un messaggio recente già pronto per il prompt: chi lo ha scritto (per i messaggi del bot, il nome del bot), testo, ora.</summary>
 public sealed record RecentMessage(string Sender, string Text, bool FromBot, long Timestamp, string? ReplyToSender = null, string? ReplyToText = null);
 
-public sealed class Prompts
+/// <param name="toolRulesFile">il file con le regole degli strumenti; se manca, quello vero (serve solo ai test, che hanno strumenti finti)</param>
+public sealed class Prompts(string? toolRulesFile = null)
 {
     public const int MaxMessages = 25; // quanti messaggi recenti ottiene al massimo
     private const int MaxMessageChars = 1000; // un messaggio più lungo di così si accorcia
@@ -24,19 +26,21 @@ public sealed class Prompts
     // regole uguali per tutte le chat: si leggono una sola volta, all'avvio (un file mancante ferma il server subito)
     private readonly string _chatRules = File.ReadAllText(Path.Combine(ProjectPaths.Root, "server", "prompts", "chat_rules.txt")).Trim();
 
-    /// <summary>Costruisce i messaggi da mandare al modello: istruzioni (system) e messaggi recenti (user). L'ultimo messaggio è quello a cui rispondere.</summary>
+    // regole per gli strumenti: tool_rules.txt ha una sezione per ogni titolo "## nome": "generale" e, per ogni strumento, "nome piene" e "nome breve"
+    private readonly Dictionary<string, string> _toolRules = ReadSections(toolRulesFile ?? Path.Combine(ProjectPaths.Root, "server", "prompts", "tool_rules.txt"));
 
-    public IReadOnlyList<LlmMessage> Build(Chat chat, IReadOnlyList<RecentMessage> recent, DateTimeOffset now)
+    /// <param name="tools">gli strumenti offerti a questa domanda: senza strumenti non c'è nessuna regola sugli strumenti (sarebbe solo rumore e spazio sprecato)</param>
+    public IReadOnlyList<LlmMessage> Build(Chat chat, IReadOnlyList<RecentMessage> recent, DateTimeOffset now, IReadOnlyList<SelectedTool>? tools = null)
     {
         var localNow = TimeZoneInfo.ConvertTime(now, Rome);
         // ritorno vero e proprio
-        return [new LlmMessage(LlmRole.System, BuildInstructions(chat, localNow)),
+        return [new LlmMessage(LlmRole.System, BuildInstructions(chat, localNow, tools ?? [])),
             new LlmMessage(LlmRole.User, BuildQuotedMessages(recent)),
         ];
     }
 
     // ISTRUZIONI (fidate): le scrive l'admin dalla dashboard, nessun messaggio WhatsApp può cambiarle
-    private string BuildInstructions(Chat chat, DateTimeOffset localNow)
+    private string BuildInstructions(Chat chat, DateTimeOffset localNow, IReadOnlyList<SelectedTool> tools)
     {
         var text = new StringBuilder();
         // costruzione iniziale del system prompt per la chat specifica
@@ -45,6 +49,17 @@ public sealed class Prompts
         text.AppendLine(); // la lascio libera
         text.AppendLine(_chatRules);
         text.AppendLine();
+
+        if (tools.Count > 0)
+        {
+            text.AppendLine(ToolRule("generale"));
+            text.AppendLine();
+            foreach (var selected in tools) // segnale forte = regole complete, debole = una riga neutra
+            {
+                text.AppendLine(ToolRule($"{selected.Tool.Name} {(selected.Strong ? "piene" : "breve")}"));
+                text.AppendLine();
+            }
+        }
 
         // gli passo la data e l'ora calcolata attualmente 
         text.AppendLine($"Data e ora attuali (Europe/Rome): {localNow.ToString("dddd d MMMM yyyy, HH:mm", Italian)}.");
@@ -91,7 +106,26 @@ public sealed class Prompts
 
     }
 
-    private static string FormatMessage(RecentMessage message)
+    private string ToolRule(string section) =>
+        _toolRules.TryGetValue(section, out var rule) ? rule : throw new InvalidOperationException($"Manca la sezione \"## {section}\" in tool_rules.txt");
+
+    /// <summary>Legge un file diviso in sezioni: una riga "## titolo" apre una sezione, il testo fino alla prossima è il suo contenuto.</summary>
+    private static Dictionary<string, string> ReadSections(string path)
+    {
+        var sections = new Dictionary<string, StringBuilder>();
+        StringBuilder? current = null;
+        foreach (var line in File.ReadLines(path))
+        {
+            if (line.StartsWith("## "))
+                sections[line[3..].Trim()] = current = new StringBuilder();
+            else
+                current?.AppendLine(line);
+        }
+        return sections.ToDictionary(s => s.Key, s => s.Value.ToString().Trim());
+    }
+
+    /// <summary>Una riga di messaggio neutralizzata: la usano il prompt e gli strumenti che restituiscono messaggi.</summary>
+    public static string FormatMessage(RecentMessage message)
     {
         var time = TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(message.Timestamp), Rome).ToString("dd/MM HH:mm", Italian);
         var sender = Neutralize(message.Sender);

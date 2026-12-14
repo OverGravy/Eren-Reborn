@@ -14,14 +14,42 @@ using OpenAI.Chat;
 
 namespace Eren.Server;
 
+
+
 // ruoli che il modello può assumere
-public enum LlmRole { System, User, Assistant }
+public enum LlmRole { System, User, Assistant, Tool }
+
+// RICHIESTA
 
 ///<summary> Un messaggio dalla conversazione da mandare al modello </summary>
-public sealed record LlmMessage(LlmRole Role, string Text);
+public sealed record LlmMessage(LlmRole Role, string Text)
+{
+    ///<summary> Messaggio Assistant: le chiamate agli strumenti che il modello aveva chiesto (vanno rimandate al modello insime ai risultati), </summary>
+    public IReadOnlyList<LlmToolCall> ToolCalls { get; init; } = [];
+
+    public string? ToolCallId { get; init; }
+
+    /// <summary>Il risultato di uno strumento, da rimandare al modello.</summary>
+    public static LlmMessage ToolResult(string toolCallId, string text) => new(LlmRole.Tool, text) { ToolCallId = toolCallId };
+
+}
+
+/// <summary>Uno strumento offerto al modello: nome, a cosa serve e lo schema JSON dei suoi parametri (il chat_id non ci sta MAI).</summary>
+public sealed record LlmTool(string Name, string Description, string ParametersJson);
+
+/// <summary>Una chiamata a uno strumento chiesta dal modello. Il modello NON esegue nulla: chiede, e il codice decide se e come fare.</summary>
+public sealed record LlmToolCall(string Id, string Name, string ArgumentsJson);
+
+// RISPOSTA
 
 // <summary>La risposta del modello: testo, token generati e tempo impiegato (per il log e per capire quanto costa il thinking).</summary>
-public sealed record LlmReply(string Text, int OutputTokens, TimeSpan Elapsed);
+public sealed record LlmReply(string Text, int OutputTokens, TimeSpan Elapsed)
+{
+    /// <summary> Gli strumenti che il modello chiede di usare (vuto = ha risposto a parole) </sumamry>
+    public IReadOnlyList<LlmToolCall> ToolCalls { get; init; } = [];
+}
+
+// EXEPTIONS
 
 /// <summary>Il modello non ha risposto (LM Studio spento, modello non caricato, tempo scaduto, risposta vuota).</summary>
 public sealed class LlmException(string message, Exception? inner = null) : Exception(message, inner);
@@ -31,8 +59,11 @@ public sealed class LlmException(string message, Exception? inner = null) : Exce
 /// </summary>
 public interface ILlm
 {
-    /// <summary>Manda la conversazione al modello. thinking=false lo spegne (più veloce, ma sbaglia di più gli strumenti).</summary>
-    Task<LlmReply> CompleteAsync(IReadOnlyList<LlmMessage> messages, bool thinking, CancellationToken cancellation = default);
+    /// <summary>
+    /// Manda la conversazione al modello. thinking=false lo spegne (più veloce, ma sbaglia di più gli strumenti).
+    /// tools: gli strumenti che il modello può chiedere di usare (null o vuoto = nessuno). Mai "tool_choice=required": il modello può sempre rifiutare.
+    /// </summary>
+    Task<LlmReply> CompleteAsync(IReadOnlyList<LlmMessage> messages, bool thinking, CancellationToken cancellation = default, IReadOnlyList<LlmTool>? tools = null);
 }
 
 public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, ILogger<Llm> logger) : ILlm
@@ -50,14 +81,16 @@ public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, I
         });
 
 
-    public async Task<LlmReply> CompleteAsync(IReadOnlyList<LlmMessage> messages, bool thinking, CancellationToken cancellation = default)
+    public async Task<LlmReply> CompleteAsync(IReadOnlyList<LlmMessage> messages, bool thinking, CancellationToken cancellation = default, IReadOnlyList<LlmTool>? tools = null)
     {
 
         var chat = messages.Select<LlmMessage, ChatMessage>(m => m.Role switch
         {
+
             LlmRole.System => new SystemChatMessage(m.Text),
             LlmRole.User => new UserChatMessage(m.Text),
-            _ => new AssistantChatMessage(m.Text),
+            LlmRole.Tool => new ToolChatMessage(m.ToolCallId, m.Text),
+            _ => ToAssistantMessage(m),
         }).ToList();
 
         var completionOptions = new ChatCompletionOptions();
@@ -65,6 +98,11 @@ public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, I
         {
             completionOptions.ReasoningEffortLevel = ChatReasoningEffortLevel.None; // spengo così il thinking in LM studio
         }
+
+        // costruzione degli strumenti offerti. NIENTE ToolChoice: il modello decide se usarli e può rifiutare un ordine nascosto in un messaggio (prompt injection)
+        foreach (var tool in tools ?? [])
+            completionOptions.Tools.Add(ChatTool.CreateFunctionTool(tool.Name, tool.Description, BinaryData.FromString(tool.ParametersJson)));
+
 
         var timer = Stopwatch.StartNew();
 
@@ -103,16 +141,45 @@ public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, I
         }
         timer.Stop();
 
-        var text = completion.Content.Count > 0 ? completion.Content[0].Text.Trim() : "";
+        // ANALISI RISPOSTA DEL MODELLO E COSTRUZIONE DELLA REPLY 
 
-        logger.LogInformation("Risposta del modello: {Tokens} token in {Seconds:F1}s, thinking={Thinking}, fine={Finish}", completion.Usage.OutputTokenCount, timer.Elapsed.TotalSeconds, thinking, completion.FinishReason);
+        // estrazione del testo della risposya
+        var text = completion.Content.Count > 0 ? completion.Content[0].Text.Trim() : "";
+        // costruzione dell'LlmToolCall da aggiungere alla reply 
+        var toolCalls = completion.ToolCalls.Select(call => new LlmToolCall(call.Id, call.FunctionName, call.FunctionArguments.ToString())).ToList();
+
+        // loggo tutte le informazioni sulla risposta interessanti (compresi gli struenti chiamati)
+        logger.LogInformation("Risposta del modello: {Tokens} token in {Seconds:F1}s, thinking={Thinking}, fine={Finish}, strumenti=[{Tools}]",
+            completion.Usage.OutputTokenCount, timer.Elapsed.TotalSeconds, thinking, completion.FinishReason, string.Join(", ", toolCalls.Select(c => c.Name)));
 
         // con il thinking acceso un contesto piccolo può finire prima della risposta vera: testo vuoto = errore, non risposta
-        if (text.Length == 0)
+        if (text.Length == 0 && toolCalls.Count == 0)
             throw new LlmException($"Risposta vuota (motivo di fine: {completion.FinishReason})");
 
-        return new LlmReply(text, completion.Usage.OutputTokenCount, timer.Elapsed);
+        return new LlmReply(text, completion.Usage.OutputTokenCount, timer.Elapsed) { ToolCalls = toolCalls };
     }
+
+    // funzione che gestisce un messaggio del modello contenente solo testo oppure chiamata agli strumenti che aveva chiesto 
+    private static AssistantChatMessage ToAssistantMessage(LlmMessage message)
+    {
+        // nessun tool chiamato 
+        if (message.ToolCalls.Count == 0)
+        {
+            return new AssistantChatMessage(message.Text);
+        }
+
+
+        var assistant = new AssistantChatMessage(message.ToolCalls.Select(call => ChatToolCall.CreateFunctionToolCall(call.Id, call.Name, BinaryData.FromString(call.ArgumentsJson))).ToList());
+
+        // se c'è del testo 
+        if (message.Text.Length > 0)
+        {
+            assistant.Content.Add(ChatMessageContentPart.CreateTextPart(message.Text));
+        }
+
+        return assistant;
+    }
+
 
     // vero se il modello che ha risposto è quello scelto in LmStudio:Model. Il suffisso "@variante" (es. @q4_k_m) e le maiuscole non contano.
     // Se la risposta non dice il modello non si può sapere: si accetta.
@@ -128,6 +195,8 @@ public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, I
     private static bool IsNotReady(Exception error) => error switch
     {
         HttpRequestException => true,
+        // il pacchetto OpenAI avvolge gli errori di rete (connessione rifiutata: server spento) in una ClientResultException senza codice HTTP
+        ClientResultException { InnerException: HttpRequestException } => true,
         ClientResultException { Status: 404 } => true,
         ClientResultException { Status: 400 } bad => bad.GetRawResponse()?.Content.ToString()
             .Contains("No models loaded", StringComparison.OrdinalIgnoreCase) == true,

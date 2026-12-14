@@ -80,6 +80,9 @@ public sealed record BotSettings : IValidatableObject
     [Required]
     public string InitialErrorReply { get; init; } = "Al momento non riesco a rispondere, riprova tra poco.";
 
+    [Range(0, 1440)]  
+    public int InitialReminderLeadMinutes { get; init; } = 30; // quanto prima dell'evento avvisare (minuti); 0 = all'ora dell'evento
+
     [Required]
     public string InitialPromptFile { get; init; } = "server/prompts/default_system_prompt.txt"; // relativo alla radice del progetto
 

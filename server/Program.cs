@@ -1,6 +1,7 @@
 // Avvio del server: configurazione, log, rotte (/incoming, /health) e, più avanti, la dashboard Blazor.
 // Ascolta SOLO su 127.0.0.1.
 using Eren.Server;
+using Eren.Server.Tools;
 using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
@@ -30,11 +31,12 @@ try
        .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning) // niente comandi SQL nel log
        .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Update", LogEventLevel.Fatal) // il doppione è previsto: niente stack trace nel log
        .Enrich.FromLogContext()
-       .WriteTo.Console(outputTemplate: "{Timestamp:HH:mm:ss} {Level:u3} {Message:lj}{NewLine}{Exception}")
+       .Enrich.With(new GroupSeparatorEnricher()) // riga vuota dopo l'ultima riga di ogni messaggio (vedi Logging.cs)
+       .WriteTo.Console(outputTemplate: LogFormats.Console)
        .WriteTo.File(
            Path.Combine(logDirectory, "server_.log"), // Serilog aggiunge la data: server_20261206.log
            rollingInterval: RollingInterval.Day,
-           outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss} {Level:u3} {SourceContext} {Message:lj}{NewLine}{Exception}"));
+           outputTemplate: LogFormats.File));
 
     // Impostazioni: ogni sezione di appsettings.json diventa un record, controllato all'avvio
     builder.Services.AddOptions<BridgeSettings>().BindConfiguration("Bridge").ValidateDataAnnotations().ValidateOnStart();
@@ -71,7 +73,13 @@ try
         FullMode = BoundedChannelFullMode.Wait, // con TryWrite: coda piena = scrittura rifiutata subito (non si blocca nessuno)
         SingleReader = true,
     }));
+    builder.Services.AddSingleton<ITool, CreateReminderTool>(); // promemoria: salva nel database e sveglia il ReminderService
+    builder.Services.AddSingleton<ITool, SummarizeTool>(); // gli strumenti: l'Agent li riceve tutti come lista (ogni nuovo strumento si aggiunge qui)
+    builder.Services.AddSingleton<Agent>(); // il ciclo degli strumenti (per ora nessuno strumento registrato)
     builder.Services.AddHostedService<ReplyWorker>();
+    builder.Services.AddSingleton(TimeProvider.System); // l'orologio: i test ne usano uno finto
+    builder.Services.AddSingleton<ReminderService>();   // il servizio dei promemoria è anche un servizio in background: lo avvia l'host
+    builder.Services.AddHostedService(services => services.GetRequiredService<ReminderService>());
     builder.Services.AddSingleton<IncomingHandler>();
     builder.Services.AddSingleton<LmStudio>();
     builder.Services.AddSingleton<ILlm, Llm>();

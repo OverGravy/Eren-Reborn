@@ -5,6 +5,7 @@ using System.Net;
 using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Eren.Server.Tools;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Eren.Server.Tests;
@@ -16,6 +17,7 @@ public class ReplyWorkerTests : IAsyncLifetime
 
     private readonly string _databaseFile = Path.Combine(Path.GetTempPath(), $"eren-worker-test-{Guid.NewGuid():N}.db");
     private readonly FakeLlm _llm = new();
+    private readonly List<ITool> _tools = []; // gli strumenti disponibili in questo test (si aggiungono dopo l'avvio: l'Agent li rilegge a ogni risposta)
     private readonly FakeBridgeHandler _bridge = new();
     private readonly ListLogger<ReplyWorker> _log = new();
     private readonly Channel<ReplyJob> _queue = Channel.CreateUnbounded<ReplyJob>();
@@ -32,7 +34,7 @@ public class ReplyWorkerTests : IAsyncLifetime
         await ErenDb.SeedChatsAsync(_dbFactory, new BotSettings { SeedChats = [Group, Private] });
 
         var bridge = new BridgeClient(new HttpClient(_bridge) { BaseAddress = new Uri("http://127.0.0.1:3001") }, NullLogger<BridgeClient>.Instance);
-        _worker = new ReplyWorker(_queue, _dbFactory, _llm, new Prompts(), bridge, _log);
+        _worker = new ReplyWorker(_queue, _dbFactory, new Agent(_llm, _tools, NullLogger<Agent>.Instance), new Prompts(TestToolRules.File), bridge, _log);
         await _worker.StartAsync(CancellationToken.None);
     }
 
@@ -388,6 +390,167 @@ public class ReplyWorkerTests : IAsyncLifetime
 
         var prompt = UserPrompt();
         Assert.Equal(1, new System.Text.RegularExpressions.Regex("</messaggi>").Count(prompt)); // resta solo quello vero in fondo
+    }
+
+    // ---------- strumenti ----------
+
+    [Fact]
+    public async Task Il_modello_puo_usare_uno_strumento_e_la_risposta_finale_va_in_chat()
+    {
+        var add = new AddTool();
+        _tools.Add(add);
+        _llm.Enqueue(FakeLlm.AsksFor(("c1", "add_numbers", """{"a":17,"b":25}""")), FakeLlm.Says("Fa **42**"));
+
+        await SayAsync(Private, "m1", "quanto fa 17 + 25?");
+        await AnsweredAsync(1);
+
+        Assert.Equal("Fa *42*", Assert.Single(_bridge.Requests).Text);  // in chat va solo la risposta finale, pulita
+        Assert.Equal("Fa *42*", (await BotMessagesAsync()).Single().Body);
+        Assert.Equal((Private, "m1"), (add.LastContext!.Chat.ChatId, add.LastContext.MessageId)); // la chat la decide il codice
+        Assert.Equal(2, _llm.Calls.Count);
+        Assert.Equal("42", _llm.Calls[1].Last().Text);                   // il modello ha visto il risultato
+    }
+
+    [Fact]
+    public async Task Le_regole_sugli_strumenti_vanno_al_modello_solo_se_si_offrono_strumenti()
+    {
+        await SayAsync(Private, "m1", "ciao");
+        await AnsweredAsync(1);
+        Assert.DoesNotContain("Istruzioni strumenti:", _llm.Calls[0][0].Text); // nessuno strumento: niente regole (spazio risparmiato)
+
+        _tools.Add(new AddTool());
+        await SayAsync(Group, "g1", "somma 1 e 2"); // un'altra chat: la storia di quella privata (con la risposta del bot) non c'entra
+        await AnsweredAsync(2);
+        Assert.Contains("Istruzioni strumenti:", _llm.Calls[1][0].Text);
+    }
+
+    [Fact]
+    public async Task Il_modello_riceve_gli_strumenti_registrati()
+    {
+        _tools.Add(new AddTool());
+
+        await SayAsync(Private, "m1", "quanto fa 2 + 2?");
+        await AnsweredAsync(1);
+
+        Assert.Equal(["add_numbers"], _llm.ToolsOffered.Single().Select(t => t.Name));
+    }
+
+    [Fact]
+    public async Task Per_una_chiacchierata_lo_strumento_registrato_non_si_offre()
+    {
+        _tools.Add(new AddTool());
+
+        await SayAsync(Private, "m1", "ciao come stai?");
+        await AnsweredAsync(1);
+
+        Assert.Empty(_llm.ToolsOffered.Single());
+        Assert.DoesNotContain("Istruzioni strumenti:", _llm.Calls[0][0].Text);
+        Assert.Contains(_log.Lines, line => line.Contains("Strumenti offerti") && line.Contains("nessuno"));
+    }
+
+    [Fact]
+    public async Task Il_segnale_si_cerca_nell_ultimo_messaggio_non_nei_precedenti()
+    {
+        _tools.Add(new AddTool());
+
+        await SayAsync(Private, "m1", "somma 1 e 2", enqueue: false); // un vecchio messaggio con il segnale: non conta
+        await SayAsync(Private, "m2", "grazie mille");
+        await AnsweredAsync(1);
+
+        Assert.Empty(_llm.ToolsOffered.Single());
+    }
+
+    [Fact]
+    public async Task Alla_fine_di_ogni_lavoro_il_log_scrive_la_riga_che_lo_chiude_con_la_durata_e_senza_testo()
+    {
+        await SayAsync(Private, "m1", "una frase SEGRETA");
+        await AnsweredAsync(1);
+
+        await Wait.UntilAsync(() => _log.Lines.Any(l => l.Contains("Lavoro concluso")), "la riga di chiusura");
+        var line = Assert.Single(_log.Lines, l => l.Contains("Lavoro concluso"));
+        Assert.Contains(Private, line);
+        Assert.Contains("id=m1", line);
+        Assert.Contains("durata=", line);
+        Assert.DoesNotContain("SEGRETA", line);
+    }
+
+    [Fact]
+    public async Task Il_lavoro_si_chiude_nel_log_anche_se_il_modello_non_risponde()
+    {
+        _llm.Error = new LlmException("LM Studio non risponde");
+
+        await SayAsync(Private, "m1", "ciao");
+
+        await Wait.UntilAsync(() => _log.Lines.Any(l => l.Contains("Lavoro concluso")), "la riga di chiusura");
+    }
+
+    [Fact]
+    public async Task Una_conferma_falsa_si_corregge_con_un_secondo_tentativo_che_ha_tutti_gli_strumenti_e_le_loro_regole()
+    {
+        _tools.Add(new AddTool());
+        _llm.Enqueue(FakeLlm.Says("Ho sommato i numeri: fa 42."), FakeLlm.Says("Non posso farlo."));
+
+        await SayAsync(Private, "m1", "ciao"); // nessun segnale: al primo tentativo lo strumento non si offre
+        await AnsweredAsync(1);
+
+        Assert.Equal("Non posso farlo.", Assert.Single(_bridge.Requests).Text);       // in chat va solo la risposta corretta
+        Assert.Empty(_llm.ToolsOffered[0]);
+        Assert.Equal(["add_numbers"], _llm.ToolsOffered[1].Select(t => t.Name));
+        Assert.DoesNotContain("Somme:", _llm.Calls[0][0].Text);                       // primo tentativo: nessuna regola sugli strumenti
+        Assert.Contains("Somme: per sommare due numeri usa add_numbers.", _llm.Calls[1][0].Text); // secondo: le regole complete
+        Assert.Equal([false, true], _llm.ThinkingUsed);
+    }
+
+    [Fact]
+    public async Task Due_conferme_false_di_fila_fanno_andare_in_chat_solo_la_frase_di_cortesia()
+    {
+        _tools.Add(new AddTool());
+        _llm.Enqueue(FakeLlm.Says("Ho sommato i numeri."), FakeLlm.Says("Sì, ho sommato i numeri: fa 42."));
+        var errorReply = await ErrorReplyAsync(Private);
+
+        await SayAsync(Private, "m1", "ciao");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "la frase di cortesia");
+
+        Assert.Equal(errorReply, _bridge.Requests[0].Text);                           // mai la bugia
+        Assert.Empty(await BotMessagesAsync());                                       // e non si salva
+    }
+
+    [Fact]
+    public async Task Il_log_dice_quali_strumenti_sono_stati_offerti_e_con_che_forza()
+    {
+        _tools.Add(new AddTool());
+
+        await SayAsync(Private, "m1", "somma 1 e 2");
+        await AnsweredAsync(1);
+
+        Assert.Contains(_log.Lines, line => line.Contains(Private) && line.Contains("add_numbers(forte)"));
+        Assert.DoesNotContain(_log.Lines, line => line.Contains("somma 1 e 2")); // mai il testo del messaggio
+    }
+
+    [Fact]
+    public async Task Uno_strumento_che_si_rompe_non_impedisce_la_risposta_in_chat()
+    {
+        _tools.Add(new BrokenTool());
+        _llm.Enqueue(FakeLlm.AsksFor(("c1", "broken", "{}")), FakeLlm.Says("Non sono riuscito, mi dispiace"));
+
+        await SayAsync(Private, "m1", "usa lo strumento rotto");
+        await AnsweredAsync(1);
+
+        Assert.Equal("Non sono riuscito, mi dispiace", Assert.Single(_bridge.Requests).Text);
+    }
+
+    [Fact]
+    public async Task Se_il_modello_chiede_strumenti_per_piu_di_3_giri_va_in_chat_la_frase_di_cortesia()
+    {
+        _tools.Add(new AddTool());
+        _llm.Enqueue(Enumerable.Range(1, 5).Select(i => FakeLlm.AsksFor(($"c{i}", "add_numbers", """{"a":1,"b":1}"""))).ToArray());
+        var errorReply = await ErrorReplyAsync(Private);
+
+        await SayAsync(Private, "m1", "somma 1 e 1");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "la frase di cortesia");
+
+        Assert.Equal(errorReply, _bridge.Requests[0].Text);
+        Assert.Empty(await BotMessagesAsync()); // non è una vera risposta: non si salva
     }
 
     [Fact]

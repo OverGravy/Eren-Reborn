@@ -1,5 +1,7 @@
 // Test di Prompts: istruzioni (prompt, regole, data e calendario calcolati dal codice) e messaggi recenti come dati citati e neutralizzati.
 
+using Eren.Server.Tools;
+
 namespace Eren.Server.Tests;
 
 public class PromptsTests
@@ -16,6 +18,7 @@ public class PromptsTests
         BotName = "Eren",
         SystemPrompt = "PROMPT-DI-PROVA: aiuti il gruppo.",
         ErrorReply = "Errore.",
+        ReminderLeadMinutes = 30,
     };
 
     private static (string System, string User) Build(params RecentMessage[] recent)
@@ -180,5 +183,56 @@ public class PromptsTests
         for (var i = text.IndexOf(part, StringComparison.Ordinal); i >= 0; i = text.IndexOf(part, i + part.Length, StringComparison.Ordinal))
             count++;
         return count;
+    }
+
+    // ---- regole sugli strumenti (tool_rules.txt): solo per gli strumenti offerti, piene se il segnale è forte e una riga se è debole ----
+
+    private static readonly AddTool Add = new();
+
+    private static string SystemWith(params SelectedTool[] tools) => new Prompts().Build(TestChat, [Msg("ciao")], Now, tools)[0].Text;
+
+    [Fact]
+    public void Senza_strumenti_offerti_non_c_e_nessuna_regola_sugli_strumenti()
+    {
+        var system = new Prompts().Build(TestChat, [Msg("ciao")], Now)[0].Text;
+
+        Assert.DoesNotContain("Istruzioni strumenti:", system);
+        Assert.DoesNotContain("summarize_chat", system);
+        Assert.Contains("Regole generali:", system); // quelle generali restano
+    }
+
+    [Fact]
+    public void Con_un_segnale_forte_ci_sono_le_regole_generali_e_quelle_complete_dello_strumento()
+    {
+        var system = SystemWith(new SelectedTool(new SummarizeTool(null!), Strong: true));
+
+        Assert.Contains("Istruzioni strumenti:", system);
+        Assert.Contains("chiama summarize_chat con il numero di ore", system);
+    }
+
+    [Fact]
+    public void Con_un_segnale_debole_c_e_solo_la_riga_breve()
+    {
+        var system = SystemWith(new SelectedTool(new SummarizeTool(null!), Strong: false));
+
+        Assert.Contains("Istruzioni strumenti:", system);
+        Assert.Contains("summarize_chat serve solo se chiedono di riassumere", system);
+        Assert.DoesNotContain("chiama summarize_chat con il numero di ore", system);
+    }
+
+    [Fact]
+    public void Le_regole_sugli_strumenti_stanno_prima_della_data()
+    {
+        var system = SystemWith(new SelectedTool(new SummarizeTool(null!), Strong: true));
+
+        Assert.True(system.IndexOf("Istruzioni strumenti:") < system.IndexOf("Data e ora attuali"));
+    }
+
+    [Fact]
+    public void Uno_strumento_senza_le_sue_regole_in_tool_rules_txt_e_un_errore_chiaro()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => SystemWith(new SelectedTool(Add, Strong: true)));
+
+        Assert.Contains("add_numbers piene", error.Message); // il nome della sezione che manca
     }
 }

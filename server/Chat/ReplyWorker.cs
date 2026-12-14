@@ -2,7 +2,9 @@
 // la pulisce per WhatsApp, la invia al bridge (POST /send) e la salva con l'id vero del messaggio inviato.
 // /incoming mette i lavori in coda e risponde subito al bridge: così il bridge non resta fermo ad aspettare il modello.
 
+using System.Diagnostics;
 using System.Threading.Channels;
+using Eren.Server.Tools;
 using Microsoft.EntityFrameworkCore;
 
 namespace Eren.Server;
@@ -10,7 +12,7 @@ namespace Eren.Server;
 /// <summary>Un lavoro in coda: rispondere al messaggio con questo id (l'id di WhatsApp) in questa chat.</summary>
 public sealed record ReplyJob(string ChatId, string MessageId);
 
-public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenDb> dbFactory, ILlm llm, Prompts prompts, BridgeClient bridge, ILogger<ReplyWorker> logger) : BackgroundService
+public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenDb> dbFactory, Agent agent, Prompts prompts, BridgeClient bridge, ILogger<ReplyWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stopping)
     {
@@ -19,6 +21,7 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
             // legge i lavori in ordine di arrivo; se la coda è vuota aspetta senza consumare CPU
             await foreach (var job in queue.Reader.ReadAllAsync(stopping))
             {
+                var started = Stopwatch.GetTimestamp();
                 try
                 {
                     await ProcessAsync(job, stopping);
@@ -28,6 +31,8 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
                     // un lavoro che va male non deve fermare la coda: si scrive nel log e si passa al successivo
                     logger.LogError(error, "Errore inatteso nel lavoro di risposta (chat {ChatId}, messaggio {MessageId})", job.ChatId, job.MessageId);
                 }
+                // l'ultima riga di ogni messaggio (dopo di lei il log lascia una riga vuota, vedi Logging.cs)
+                logger.LogInformation("Lavoro concluso: chat={ChatId} id={MessageId} durata={Millis} ms", job.ChatId, job.MessageId, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             }
         }
         catch (OperationCanceledException)
@@ -52,8 +57,16 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
         string answer;
         try
         {
-            var reply = await llm.CompleteAsync(prompts.Build(chat, recent, DateTimeOffset.UtcNow), thinking: false, stopping); // chiamo il modello e mi faccio dare la risposta
-            answer = WhatsAppText.Clean(reply.Text); // pulisco la risposta
+            // il codice sceglie quali strumenti offrire guardando il messaggio a cui si risponde (l'ultimo)
+            var now = DateTimeOffset.UtcNow;
+            var selected = ToolSelector.Select(recent.Count > 0 ? recent[^1].Text : "", agent.Tools);
+            logger.LogInformation("Strumenti offerti: chat={ChatId} strumenti={Tools}", chat.ChatId,
+                selected.Count == 0 ? "nessuno" : string.Join(",", selected.Select(t => $"{t.Tool.Name}({(t.Strong ? "forte" : "debole")})")));
+            
+            // per il secondo tentativo dopo una conferma falsa: istruzioni con le regole complete di TUTTI gli strumenti
+            var retrySystem = prompts.Build(chat, recent, now, agent.Tools.Select(t => new SelectedTool(t, Strong: true)).ToList())[0];
+            var result = await agent.RunAsync(prompts.Build(chat, recent, now, selected), new ToolContext(chat, job.MessageId), stopping, selected.Select(t => t.Tool).ToList(), retrySystem); // il ciclo modello -> strumenti -> risposta
+            answer = WhatsAppText.Clean(result.Text); // pulisco la risposta
         }
         catch (LlmException error)
         {

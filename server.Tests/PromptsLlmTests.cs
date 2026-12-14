@@ -20,6 +20,7 @@ public class PromptsLlmTests
             ReplyMode = "name",
             BotName = "Eren",
             ErrorReply = "Errore.",
+            ReminderLeadMinutes = 30,
             SystemPrompt = File.ReadAllText(Path.Combine(ProjectPaths.Root, "server", "prompts", "default_system_prompt.txt")).Trim(),
         };
         var settings = Options.Create(new LmStudioSettings { Model = Environment.GetEnvironmentVariable("EREN_TEST_MODEL") ?? "qwen/qwen3.5-9b" });

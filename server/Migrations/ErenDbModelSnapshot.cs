@@ -36,6 +36,9 @@ namespace Eren.Server.Migrations
                     b.Property<string>("Name")
                         .HasColumnType("TEXT");
 
+                    b.Property<int>("ReminderLeadMinutes")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("ReplyMode")
                         .IsRequired()
                         .HasColumnType("TEXT");
@@ -98,6 +101,44 @@ namespace Eren.Server.Migrations
                     b.ToTable("messages", (string)null);
                 });
 
+            modelBuilder.Entity("Eren.Server.Reminder", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ChatId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("EventAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("RemindAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Text")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ChatId", "Status");
+
+                    b.HasIndex("Status", "RemindAt");
+
+                    b.ToTable("reminders", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_reminders_status", "\"Status\" IN ('pending', 'sent', 'failed', 'cancelled')");
+
+                            t.HasCheckConstraint("CK_reminders_times", "\"RemindAt\" <= \"EventAt\"");
+                        });
+                });
+
             modelBuilder.Entity("Eren.Server.Sender", b =>
                 {
                     b.Property<string>("SenderId")
@@ -124,6 +165,15 @@ namespace Eren.Server.Migrations
                         .WithMany()
                         .HasForeignKey("SenderId")
                         .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("Eren.Server.Reminder", b =>
+                {
+                    b.HasOne("Eren.Server.Chat", null)
+                        .WithMany()
+                        .HasForeignKey("ChatId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 #pragma warning restore 612, 618
         }

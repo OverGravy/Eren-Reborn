@@ -16,6 +16,7 @@ public sealed class Chat
     public required string BotName { get; set; }     // nome con cui il bot si presenta e con cui lo si chiama
     public required string SystemPrompt { get; set; }// istruzioni di questa chat (data e ora le aggiunge il codice)
     public required string ErrorReply { get; set; }  // frase mostrata quando il modello non risponde
+    public required int ReminderLeadMinutes { get; set; } // anticipo predefinito dei promemoria di questa chat, in minuti (0 = all'ora dell'evento)
 }
 
 /// <summary>Chi scrive nelle chat: l'id non cambia mai, il nome può cambiare.</summary>
@@ -38,12 +39,38 @@ public sealed class Message
     public bool FromBot { get; set; }
 }
 
+/// <summary>Gli stati di un promemoria: un valore fuori da questi non entra nel database (c'è anche un vincolo nella tabella).</summary>
+public static class ReminderStatus
+{
+    public const string Pending = "pending"; // da inviare
+    public const string Sent= "sent";        // inviato
+    public const string Failed = "failed";   // non si è riuscito a inviarlo entro il tempo massimo
+    public const string Cancelled = "cancelled"; // annullato da chi era nella chat
+}
+
+/// <summary>
+/// Un promemoria di una chat. Due orari: quando c'è l'evento (EventAt) e quando avvisare (RemindAt, di solito un po' prima).
+/// Date in secondi Unix UTC, come i messaggi. Il database è la fonte di verità: le sveglie non si tengono in memoria.
+/// </summary>
+public sealed class Reminder
+{
+    public long Id {get; set;}                // chiave interna
+    public required string ChatId {get; set;} //l'id della chat a cui appartiene e in cui si invia
+    public required string Text {get; set;}   // cosa ricordare con eventuali link 
+    public long EventAt {get; set;}           // Quando c'è l'evento 
+    public long RemindAt {get; set; }         //Quando inviare l'avviso 
+    public required string Status{ get; set;} // è il reminder dello status 
+}
+
+
 public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options)
 {
     public DbSet<Chat> Chats => Set<Chat>();
     public DbSet<Sender> Senders => Set<Sender>();
     public DbSet<Message> Messages => Set<Message>();
+    public DbSet<Reminder> Reminders => Set<Reminder>();
 
+    // creazione delle entità
     protected override void OnModelCreating(ModelBuilder model)
     {
         model.Entity<Chat>(chat =>
@@ -57,6 +84,19 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
                     "\"ChatId\" LIKE '_%@g.us' OR \"ChatId\" LIKE '_%@s.whatsapp.net' OR \"ChatId\" LIKE '_%@lid'");
             });
             chat.HasKey(x => x.ChatId);
+        });
+
+        model.Entity<Reminder>(reminder =>
+        {
+           reminder.ToTable("reminders", table =>
+            {
+                table.HasCheckConstraint("CK_reminders_status", "\"Status\" IN ('pending', 'sent', 'failed', 'cancelled')");
+                table.HasCheckConstraint("CK_reminders_times", "\"RemindAt\" <= \"EventAt\""); // l'avviso non può arrivare dopo l'evento
+            });
+            reminder.HasIndex(x => new { x.Status, x.RemindAt }); // per trovare il prossimo da inviare
+            reminder.HasIndex(x => new { x.ChatId, x.Status });   // per elencare quelli in attesa di una chat
+            // Cascade: togliere una chat cancella anche i suoi promemoria (a differenza dei messaggi, che restano)
+            reminder.HasOne<Chat>().WithMany().HasForeignKey(x => x.ChatId).OnDelete(DeleteBehavior.Cascade);
         });
 
         model.Entity<Sender>(sender =>
@@ -124,6 +164,7 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
                 BotName = bot.InitialBotName,
                 SystemPrompt = prompt,
                 ErrorReply = bot.InitialErrorReply,
+                ReminderLeadMinutes = bot.InitialReminderLeadMinutes,
             });
             created++;
         }
