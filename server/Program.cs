@@ -13,16 +13,17 @@ using System.Threading.Channels;
 // Log di emergenza: serve se il server non riesce nemmeno ad avviarsi (per esempio una configurazione sbagliata)
 Log.Logger = new LoggerConfiguration().WriteTo.Console().CreateBootstrapLogger();
 
+// La cartella dei log: Log:Directory (relativa alla radice del progetto), di default logs/server
+static string LogDirectory(IConfiguration configuration) => Path.GetFullPath(configuration["Log:Directory"] ?? "logs/server", ProjectPaths.Root);
+
 try
 {
     var builder = WebApplication.CreateBuilder(args); // il file di impostazioni locali, se manca nessun problema, se c'è vince lui   
 
     builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true);
 
-    // log : console + un file al giorno in logs/server/.
+    // log : console + un file al giorno in Log:Directory (di default logs/server/; i test lo spostano in una cartella temporanea).
     // Ma il testo dei messaggi solo: chat_id, id, lunghezza, esiti.
-
-    var logDirectory = Path.Combine(ProjectPaths.Root, "logs", "server");
 
     // preserveStaticLogger: serve ai test, che avviano più server nello stesso processo (il log di emergenza si può "congelare" una volta sola)
     builder.Host.UseSerilog(preserveStaticLogger: true, configureLogger: (context, services, logging) => logging
@@ -30,11 +31,12 @@ try
        .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning) // le richieste web in dettaglio non servono
        .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning) // niente comandi SQL nel log
        .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Update", LogEventLevel.Fatal) // il doppione è previsto: niente stack trace nel log
+       .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command", LogEventLevel.Fatal) // lo stesso per l'INSERT rifiutato: lo gestisce IncomingHandler, non deve sembrare un guasto
        .Enrich.FromLogContext()
        .Enrich.With(new GroupSeparatorEnricher()) // riga vuota dopo l'ultima riga di ogni messaggio (vedi Logging.cs)
        .WriteTo.Console(outputTemplate: LogFormats.Console)
        .WriteTo.File(
-           Path.Combine(logDirectory, "server_.log"), // Serilog aggiunge la data: server_20261206.log
+           Path.Combine(LogDirectory(context.Configuration), "server_.log"), // Serilog aggiunge la data: server_20261206.log
            rollingInterval: RollingInterval.Day,
            outputTemplate: LogFormats.File));
 
@@ -73,6 +75,7 @@ try
         FullMode = BoundedChannelFullMode.Wait, // con TryWrite: coda piena = scrittura rifiutata subito (non si blocca nessuno)
         SingleReader = true,
     }));
+    builder.Services.AddSingleton<ITool, CancelReminderTool>(); // annulla: l'id lo prende dall'elenco "Promemoria in attesa" del prompt
     builder.Services.AddSingleton<ITool, CreateReminderTool>(); // promemoria: salva nel database e sveglia il ReminderService
     builder.Services.AddSingleton<ITool, SummarizeTool>(); // gli strumenti: l'Agent li riceve tutti come lista (ogni nuovo strumento si aggiunge qui)
     builder.Services.AddSingleton<Agent>(); // il ciclo degli strumenti (per ora nessuno strumento registrato)
@@ -94,7 +97,7 @@ try
     // dove sta il database
     var databasePath = app.Services.GetRequiredService<IOptions<DatabaseSettings>>().Value.FullPath;
     // log diavvio 
-    app.Logger.LogInformation("Avvio del server su 127.0.0.1:8001. Database: {Database}. Log: {LogDirectory}", databasePath, logDirectory);
+    app.Logger.LogInformation("Avvio del server su 127.0.0.1:8001. Database: {Database}. Log: {LogDirectory}", databasePath, LogDirectory(app.Configuration));
     // esegue la migrazione all'avvio 
     var dbFactory = app.Services.GetRequiredService<IDbContextFactory<ErenDb>>();
     await ErenDb.MigrateAsync(dbFactory);

@@ -164,13 +164,13 @@ public sealed record AddArgs
 }
 
 /// <summary>Uno strumento di prova che somma due numeri: ricorda con che contesto e quante volte è stato eseguito.</summary>
-public sealed class AddTool : Tool<AddArgs>
+public sealed class AddTool(string? giveUp = null) : Tool<AddArgs>
 {
     public override string Name => "add_numbers";
     public override string Description => "Somma due numeri";
     public override ToolSignals Signals { get; } = new(Strong: ["somma", "quanto fa"], Weak: ["numeri"], Effect: ToolEffect.Read);
     // come dichiarerebbe di averlo usato: "ho sommato i numeri", "somma calcolata", "ti avviso"
-    public override ToolClaims Claims { get; } = new(Objects: ["somma", "numeri", "risultato"], Verbs: ["sommato", "sommo", "calcolato", "calcolo"], Promises: ["ti avviso"]);
+    public override ToolClaims Claims { get; } = new(Objects: ["somma", "numeri", "risultato"], Verbs: ["sommato", "sommo", "calcolato", "calcolo"], Promises: ["ti avviso"], GiveUp: giveUp);
 
     public int Runs { get; private set; }
     public ToolContext? LastContext { get; private set; }

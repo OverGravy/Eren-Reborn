@@ -50,7 +50,9 @@ public sealed class Agent(ILlm llm, IEnumerable<ITool> registeredTools, ILogger<
         if (claimed is not null)
         {
             logger.LogWarning("Conferma falsa anche al secondo tentativo: chat={ChatId} strumento={Tool}", context.Chat.ChatId, claimed);
-            throw new LlmException("Il modello dichiara azioni che non ha eseguito"); // in chat va solo la frase di cortesia
+            // in chat va solo una frase di cortesia: quella dello strumento (cosa non è riuscito e cosa fare), se ce l'ha, altrimenti quella della chat
+            var giveUp = registeredTools.FirstOrDefault(t => t.Name == claimed)?.Claims.GiveUp;
+            throw new LlmException("Il modello dichiara azioni che non ha eseguito", userMessage: giveUp);
         }
         return new AgentResult(text, runs);
     }

@@ -1,5 +1,5 @@
-// Gli strumenti dei promemoria (condividono formato e regole). Per ora: create_reminder; list_reminders e cancel_reminder arrivano nel passo 5d.
-// Il modello dà SOLO testo e momento dell'evento: la chat la decide il codice, l'ora dell'avviso la calcola il codice (anticipo della chat o richiesto).
+// Gli strumenti dei promemoria: create_reminder e cancel_reminder (l'elenco non è uno strumento: sta nel prompt, vedi "Promemoria in attesa" in Prompts.cs).
+// Il modello dà SOLO testo e momento dell'evento (o il numero da annullare): la chat la decide il codice, l'ora dell'avviso la calcola il codice.
 
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
@@ -31,8 +31,6 @@ public sealed class CreateReminderTool(IDbContextFactory<ErenDb> dbFactory, Remi
     public const int MaxPendingPerChat = 20;  // promemoria in attesa per chat
     public const int MaxDays = 365;           // quanto lontano può essere l'evento
 
-    private static readonly TimeZoneInfo Rome = TimeZoneInfo.FindSystemTimeZoneById("Europe/Rome");
-    private static readonly CultureInfo Italian = new("it-IT");
     private static readonly string[] WhenFormats = ["yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss"];
 
     public override string Name => "create_reminder";
@@ -51,12 +49,15 @@ public sealed class CreateReminderTool(IDbContextFactory<ErenDb> dbFactory, Remi
         Verbs:
         [
             "creato", "impostato", "messo", "fissato", "aggiunto", "segnato", "salvato", "registrato",   // passato e cambio di stato
+            "creata", "impostata", "messa", "fissata", "aggiunta", "segnata", "salvata", "registrata",   // al femminile ("sveglia impostata"): i plurali no, potrebbero essere un elenco
             "creo", "imposto", "metto", "fisso", "aggiungo", "segno", "salvo",                           // presente
             "creero", "impostero", "mettero", "fissero", "aggiungero",                                   // futuro
+            "creando", "impostando", "mettendo", "fissando", "aggiungendo", "salvando",                  // gerundio ("Creando ora il promemoria...")
         ],
         // "ti ricordo di chiamare Luca" è una promessa; "ti ricordo che sabato c'è la cena" è un'informazione e non c'è
         Promises: ["ti avviso", "ti avvisero", "ti ricordero", "ti ricordo di", "ti scrivero", "vi avviso", "vi avvisero", "vi ricordero", "vi ricordo di", "vi scrivero",
-                   "riceverai un avviso", "riceverai un promemoria", "riceverete un avviso", "riceverete un promemoria"]);
+                   "riceverai un avviso", "riceverai un promemoria", "riceverete un avviso", "riceverete un promemoria"],
+        GiveUp: "Non sono riuscito a creare il promemoria. Riprova scrivendo cosa, il giorno e l'ora, per esempio «ricordami domani alle 15 di chiamare Luca».");
 
     protected override async Task<ToolResult> RunAsync(ToolContext context, CreateReminderArgs args, CancellationToken cancellation)
     {
@@ -76,7 +77,7 @@ public sealed class CreateReminderTool(IDbContextFactory<ErenDb> dbFactory, Remi
             return ToolResult.Error(whenError);
 
         if (eventAt <= now)
-            return ToolResult.Error("l'evento è nel passato: indica un momento futuro (data e ora di adesso: " + Format(now) + ")");
+            return ToolResult.Error("l'evento è nel passato: indica un momento futuro (data e ora di adesso: " + RomeTime.Describe(now) + ")");
         if (eventAt > now.AddDays(MaxDays))
             return ToolResult.Error($"l'evento è troppo lontano (massimo {MaxDays} giorni)");
 
@@ -91,7 +92,7 @@ public sealed class CreateReminderTool(IDbContextFactory<ErenDb> dbFactory, Remi
         var pending = db.Reminders.Where(r => r.ChatId == context.Chat.ChatId && r.Status == ReminderStatus.Pending); // SOLO questa chat
 
         if (await pending.AnyAsync(r => r.Text == text && r.EventAt == eventSeconds, cancellation))
-            return ToolResult.Ok($"Esiste già un promemoria identico: «{text}», evento {Format(eventAt)}. Non ne ho creato un altro.");
+            return ToolResult.Ok($"Esiste già un promemoria identico: «{text}», evento {RomeTime.Describe(eventAt)}. Non ne ho creato un altro.");
         if (await pending.CountAsync(cancellation) >= MaxPendingPerChat)
             return ToolResult.Error($"in questa chat ci sono già {MaxPendingPerChat} promemoria in attesa: bisogna annullarne qualcuno prima di crearne altri");
 
@@ -106,8 +107,8 @@ public sealed class CreateReminderTool(IDbContextFactory<ErenDb> dbFactory, Remi
         await db.SaveChangesAsync(cancellation);
         reminders.Notify(); // sveglia il servizio: potrebbe dormire fino a un'ora successiva
 
-        var notice = remindAt == eventAt ? "all'ora dell'evento" : $"{Format(remindAt)} ({(int)(eventAt - remindAt).TotalMinutes} minuti prima)";
-        return ToolResult.Ok($"Promemoria creato: «{text}». Evento: {Format(eventAt)}. Avviso: {notice}.");
+        var notice = remindAt == eventAt ? "all'ora dell'evento" : $"{RomeTime.Describe(remindAt)} ({(int)(eventAt - remindAt).TotalMinutes} minuti prima)";
+        return ToolResult.Ok($"Promemoria creato: «{text}». Evento: {RomeTime.Describe(eventAt)}. Avviso: {notice}.");
     }
 
     /// <summary>Legge "AAAA-MM-GGTHH:MM" come ora di Roma (senza fuso scritto: il modello non deve fare conti sul fuso).</summary>
@@ -119,20 +120,86 @@ public sealed class CreateReminderTool(IDbContextFactory<ErenDb> dbFactory, Remi
             error = "'when' non è valido: usa il formato AAAA-MM-GGTHH:MM, ora di Roma, senza fuso (per esempio 2026-12-19T20:30)";
             return false;
         }
-        if (Rome.IsInvalidTime(local))
+        if (RomeTime.Zone.IsInvalidTime(local))
         {
             error = "quell'ora non esiste (cambio dell'ora legale): scegli un altro orario";
             return false;
         }
-        eventAt = new DateTimeOffset(local, Rome.GetUtcOffset(local));
+        eventAt = new DateTimeOffset(local, RomeTime.Zone.GetUtcOffset(local));
         error = "";
         return true;
     }
 
-    /// <summary>"sabato 19 dicembre alle 20:30" in ora di Roma: il giorno della settimana lo calcola il codice (il modello sbaglia).</summary>
-    private static string Format(DateTimeOffset moment)
+}
+
+public sealed record CancelReminderArgs
+{
+    [Description("Il numero del promemoria da annullare: quello tra parentesi quadre in \"Promemoria in attesa\". Ometti se annulli tutti")]
+    [Range(1, long.MaxValue)]
+    public long? Id { get; init; }
+
+    [Description("true per annullare TUTTI i promemoria in attesa di questa chat, solo se l'utente lo chiede esplicitamente. Ometti se annulli uno solo")]
+    public bool? All { get; init; }
+}
+
+public sealed class CancelReminderTool(IDbContextFactory<ErenDb> dbFactory, ReminderService reminders) : Tool<CancelReminderArgs>
+{
+    public override string Name => "cancel_reminder";
+    public override string Description => "Annulla uno o tutti i promemoria in attesa di questa chat";
+
+    // Uno strumento che toglie qualcosa si offre SOLO con un segnale forte nel messaggio: i segnali deboli non servono (e non si userebbero)
+    public override ToolSignals Signals { get; } = new(
+        Strong: ["annulla", "annullare", "annullami", "annullo", "annulli", "cancella", "cancellare", "cancellami", "cancello", "cancelli",
+                 "elimina", "eliminare", "elimino", "elimini", "togli", "togliere", "tolgo", "rimuovi", "rimuovere", "rimuovo",
+                 "non serve piu", "non mi serve piu"], // anche "annullo" e "annulli": sono le parole di una domanda del bot ("Vuoi che annulli…?")
+        Weak: [],
+        Effect: ToolEffect.Destroy);
+
+    public override ToolClaims Claims { get; } = new(
+        Objects: ["promemoria", "sveglia", "avviso"],
+        Verbs:
+        [
+            "annullato", "cancellato", "eliminato", "tolto", "rimosso",   // passato e cambio di stato
+            "annullata", "cancellata", "eliminata", "tolta", "rimossa",   // al femminile ("sveglia annullata")
+            "annullati", "cancellati", "eliminati", "tolti", "rimossi",   // al plurale ("Annullati i promemoria!"): per annullare è naturale, e non è un elenco
+            "annullo", "cancello", "elimino", "tolgo", "rimuovo",         // presente
+            "annullero", "cancellero", "eliminero", "togliero", "rimuovero", // futuro
+            "annullando", "cancellando", "eliminando", "togliendo", "rimuovendo", // gerundio ("Annullando ora il promemoria...")
+        ],
+        // senza oggetto: "Annullati tutti!", "Fatto, annullato tutto"
+        Promises: ["annullati tutti", "annullato tutto", "cancellati tutti", "cancellato tutto", "eliminati tutti", "eliminato tutto", "tolti tutti", "tolto tutto",
+                   "tutti annullati", "tutto annullato", "tutti cancellati", "tutto cancellato", "tutti eliminati", "tutto eliminato"],
+        GiveUp: "Non sono riuscito ad annullare il promemoria. Riprova dicendo quale, per esempio «annulla il promemoria della cena», oppure «annulla tutti i promemoria».");
+
+    protected override async Task<ToolResult> RunAsync(ToolContext context, CancelReminderArgs args, CancellationToken cancellation)
     {
-        var local = TimeZoneInfo.ConvertTime(moment, Rome);
-        return $"{local.ToString("dddd d MMMM", Italian)} alle {local:HH:mm}";
+        var all = args.All == true;
+        if ((args.Id is null) == !all)
+            return ToolResult.Error("indica quale annullare: o 'id' (il numero tra parentesi quadre) oppure 'all' = true per tutti, uno solo dei due");
+
+        await using var db = await dbFactory.CreateDbContextAsync(cancellation);
+        // SOLO i promemoria in attesa di QUESTA chat: l'id di un'altra chat o di uno già inviato non si trova (e non si dice che esiste)
+        var pending = db.Reminders.Where(r => r.ChatId == context.Chat.ChatId && r.Status == ReminderStatus.Pending);
+
+        if (all)
+        {
+            var list = await pending.ToListAsync(cancellation);
+            if (list.Count == 0)
+                return ToolResult.Ok("Non c'è nessun promemoria in attesa in questa chat: non ho annullato niente.");
+            foreach (var reminder in list)
+                reminder.Status = ReminderStatus.Cancelled;
+            await db.SaveChangesAsync(cancellation);
+            reminders.Notify();
+            return ToolResult.Ok($"Annullati {list.Count} promemoria in attesa di questa chat.");
+        }
+
+        var one = await pending.FirstOrDefaultAsync(r => r.Id == args.Id, cancellation);
+        if (one is null)
+            return ToolResult.Error("non c'è nessun promemoria in attesa con quel numero in questa chat (forse è già stato inviato o annullato): guarda l'elenco \"Promemoria in attesa\"");
+
+        one.Status = ReminderStatus.Cancelled;
+        await db.SaveChangesAsync(cancellation);
+        reminders.Notify(); // sveglia il servizio: il prossimo promemoria da inviare potrebbe essere un altro
+        return ToolResult.Ok($"Promemoria annullato: «{one.Text}» (evento {RomeTime.Describe(DateTimeOffset.FromUnixTimeSeconds(one.EventAt))}).");
     }
 }

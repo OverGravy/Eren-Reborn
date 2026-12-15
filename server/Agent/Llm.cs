@@ -52,7 +52,11 @@ public sealed record LlmReply(string Text, int OutputTokens, TimeSpan Elapsed)
 // EXEPTIONS
 
 /// <summary>Il modello non ha risposto (LM Studio spento, modello non caricato, tempo scaduto, risposta vuota).</summary>
-public sealed class LlmException(string message, Exception? inner = null) : Exception(message, inner);
+public sealed class LlmException(string message, Exception? inner = null, string? userMessage = null) : Exception(message, inner)
+{
+    /// <summary>Se c'è, è il testo da mandare in chat al posto della frase di cortesia della chat (per esempio "non sono riuscito a creare il promemoria, riprova…").</summary>
+    public string? UserMessage { get; } = userMessage;
+}
 
 /// <summary>
 /// interfaccia classe Llm, deve per forza avere completeAsync

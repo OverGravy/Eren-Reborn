@@ -59,20 +59,27 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
         {
             // il codice sceglie quali strumenti offrire guardando il messaggio a cui si risponde (l'ultimo)
             var now = DateTimeOffset.UtcNow;
-            var selected = ToolSelector.Select(recent.Count > 0 ? recent[^1].Text : "", agent.Tools);
-            logger.LogInformation("Strumenti offerti: chat={ChatId} strumenti={Tools}", chat.ChatId,
-                selected.Count == 0 ? "nessuno" : string.Join(",", selected.Select(t => $"{t.Tool.Name}({(t.Strong ? "forte" : "debole")})")));
-            
+            // una risposta breve a una domanda del bot ("sì", "quello della cena") porta con sé i segnali della domanda (stato della conversazione)
+            var question = ToolSelector.QuestionBeingAnswered(recent);
+            var selected = ToolSelector.Select(recent.Count > 0 ? recent[^1].Text : "", agent.Tools, question);
+            logger.LogInformation("Strumenti offerti: chat={ChatId} strumenti={Tools}{AfterQuestion}", chat.ChatId,
+                selected.Count == 0 ? "nessuno" : string.Join(",", selected.Select(t => $"{t.Tool.Name}({(t.Strong ? "forte" : "debole")})")),
+                question is null ? "" : " (risposta a una domanda del bot)");
+
+            // i promemoria in attesa si mostrano al modello solo se si parla di promemoria (e solo quelli di QUESTA chat)
+            var reminders = selected.Any(t => t.Tool is CreateReminderTool or CancelReminderTool) ? await LoadPendingRemindersAsync(db, chat, stopping) : null;
+
             // per il secondo tentativo dopo una conferma falsa: istruzioni con le regole complete di TUTTI gli strumenti
-            var retrySystem = prompts.Build(chat, recent, now, agent.Tools.Select(t => new SelectedTool(t, Strong: true)).ToList())[0];
-            var result = await agent.RunAsync(prompts.Build(chat, recent, now, selected), new ToolContext(chat, job.MessageId), stopping, selected.Select(t => t.Tool).ToList(), retrySystem); // il ciclo modello -> strumenti -> risposta
+            var retrySystem = prompts.Build(chat, recent, now, agent.Tools.Select(t => new SelectedTool(t, Strong: true)).ToList(), reminders)[0];
+            var result = await agent.RunAsync(prompts.Build(chat, recent, now, selected, reminders), new ToolContext(chat, job.MessageId), stopping, selected.Select(t => t.Tool).ToList(), retrySystem); // il ciclo modello -> strumenti -> risposta
             answer = WhatsAppText.Clean(result.Text); // pulisco la risposta
         }
         catch (LlmException error)
         {
-            // va in chat SOLO la frase di cortesia (mai il testo dell'errore) e non si salva: non è una vera risposta
+            // va in chat SOLO una frase di cortesia (mai il testo dell'errore) e non si salva: non è una vera risposta.
+            // Se il modello ha mentito sull'azione di uno strumento, è la frase di quello strumento (dice cosa fare); altrimenti quella della chat
             logger.LogWarning("Il modello non ha risposto nella chat {ChatId}: {Message}", chat.ChatId, error.Message);
-            await SendAsync(db, chat, job, chat.ErrorReply, stopping);
+            await SendAsync(db, chat, job, error.UserMessage ?? chat.ErrorReply, stopping);
             return;
         }
 
@@ -146,6 +153,14 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
     /// Gli ultimi messaggi DI QUESTA CHAT (anche le risposte del bot), dal più vecchio al più recente, con il nome di chi li ha scritti.
     /// Se un messaggio ne cita un altro, si aggiungono mittente e testo del messaggio citato (anche se è più vecchio dei messaggi recenti).
     /// </summary>
+    /// <summary>I promemoria ancora da inviare di questa chat (mai di un'altra), dal più vicino: sono al massimo 20.</summary>
+    private static Task<List<PendingReminder>> LoadPendingRemindersAsync(ErenDb db, Chat chat, CancellationToken stopping) =>
+        db.Reminders.AsNoTracking()
+            .Where(r => r.ChatId == chat.ChatId && r.Status == ReminderStatus.Pending)
+            .OrderBy(r => r.EventAt).ThenBy(r => r.Id)
+            .Select(r => new PendingReminder(r.Id, r.Text, r.EventAt, r.RemindAt))
+            .ToListAsync(stopping);
+
     private static async Task<List<RecentMessage>> LoadRecentAsync(ErenDb db, Chat chat, CancellationToken stopping)
     {
         var rows = await db.Messages.AsNoTracking()

@@ -341,8 +341,19 @@ public class AgentTests
         var error = await Assert.ThrowsAsync<LlmException>(() => RunAsync(CreateAgent(_add)));
 
         Assert.Contains("azioni", error.Message);
+        Assert.Null(error.UserMessage);               // lo strumento non ha un messaggio suo: in chat andrà la frase di cortesia della chat
         Assert.Equal(2, _llm.Calls.Count);
         Assert.Equal(0, _add.Runs);
+    }
+
+    [Fact]
+    public async Task Se_lo_strumento_ha_un_messaggio_suo_l_errore_lo_porta_con_se()
+    {
+        _llm.Enqueue(FakeLlm.Says("Ho sommato i numeri."), FakeLlm.Says("Sì, ho sommato i numeri, fa 42."));
+
+        var error = await Assert.ThrowsAsync<LlmException>(() => RunAsync(CreateAgent(new AddTool("Non sono riuscito a sommare: riprova."))));
+
+        Assert.Equal("Non sono riuscito a sommare: riprova.", error.UserMessage);
     }
 
     [Fact]

@@ -111,6 +111,107 @@ public class ToolSelectorTests
         Assert.Empty(Select("ciao", Create, Cancel, Summarize));
     }
 
+    // ---------- conferme brevi: la risposta a una domanda del bot è STATO DELLA CONVERSAZIONE ----------
+
+    private const string Question = "Vuoi che annulli il promemoria della cena?";
+    private static RecentMessage FromUser(string text, long at) => new("Anna", text, FromBot: false, at);
+    private static RecentMessage FromBot(string text, long at) => new("Eren", text, FromBot: true, at);
+
+    private static readonly CancelReminderTool RealCancel = new(null!, null!);
+    private static readonly CreateReminderTool CreateReal = new(null!, null!, TimeProvider.System);
+
+    [Theory]
+    [InlineData("sì")]
+    [InlineData("Si!")]
+    [InlineData("ok")]
+    [InlineData("va bene")]
+    [InlineData("certo, grazie")]
+    [InlineData("confermo")]
+    [InlineData("quello della cena")]
+    [InlineData("il secondo")]
+    [InlineData("tutti")]
+    [InlineData("sì, annulla pure")]
+    [InlineData("👍 sì")]
+    public void Una_risposta_breve_a_una_domanda_del_bot_porta_con_se_la_domanda(string reply)
+    {
+        Assert.Equal(Question, ToolSelector.QuestionBeingAnswered([FromBot(Question, 1000), FromUser(reply, 1010)]));
+    }
+
+    [Theory]
+    [InlineData("no")]
+    [InlineData("No grazie")]
+    [InlineData("non adesso")]
+    [InlineData("niente, lascia stare")]
+    [InlineData("mai")]
+    public void Un_rifiuto_non_e_una_conferma(string reply)
+    {
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromBot(Question, 1000), FromUser(reply, 1010)]));
+    }
+
+    [Fact]
+    public void Una_risposta_lunga_ha_i_suoi_segnali_e_non_e_una_risposta_breve()
+    {
+        var reply = "sì però sposta la cena di sabato alle otto e mezza";   // 10 parole
+
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromBot(Question, 1000), FromUser(reply, 1010)]));
+    }
+
+    [Fact]
+    public void Un_messaggio_senza_parole_come_una_sola_emoji_non_conta()
+    {
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromBot(Question, 1000), FromUser("👍", 1010)]));
+    }
+
+    [Fact]
+    public void La_domanda_deve_essere_del_bot_con_un_punto_interrogativo_e_subito_prima()
+    {
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromUser("Annullo il promemoria?", 1000), FromUser("sì", 1010)]));        // la domanda non è del bot
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromBot("Ho annullato il promemoria della cena.", 1000), FromUser("sì", 1010)])); // non è una domanda
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromBot(Question, 1000), FromUser("boh", 1005), FromUser("sì", 1010)]));          // c'è un altro messaggio in mezzo (gruppi)
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromUser("ciao", 1000), FromBot(Question, 1010)]));                          // l'ultimo è del bot
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromUser("sì", 1010)]));                                                      // un solo messaggio
+        Assert.Null(ToolSelector.QuestionBeingAnswered([]));
+    }
+
+    [Fact]
+    public void Una_domanda_di_piu_di_15_minuti_fa_non_vale_piu()
+    {
+        Assert.NotNull(ToolSelector.QuestionBeingAnswered([FromBot(Question, 1000), FromUser("sì", 1000 + 15 * 60)]));
+        Assert.Null(ToolSelector.QuestionBeingAnswered([FromBot(Question, 1000), FromUser("sì", 1000 + 15 * 60 + 1)]));
+    }
+
+    [Fact]
+    public void Un_si_da_solo_non_offre_nessuno_strumento_ma_dopo_la_domanda_si_offrono_quelli_della_domanda()
+    {
+        Assert.Empty(ToolSelector.Select("sì", [RealCancel, CreateReal]));
+
+        var selected = ToolSelector.Select("sì", [RealCancel, CreateReal], Question);
+
+        Assert.Equal([("cancel_reminder", true), ("create_reminder", true)], selected.Select(t => (t.Tool.Name, t.Strong)));
+    }
+
+    [Fact]
+    public void Anche_lo_strumento_che_toglie_si_offre_con_il_segnale_forte_della_domanda_confermata()
+    {
+        var selected = ToolSelector.Select("quello della cena", [RealCancel], "Quale promemoria annullo: la cena o la chiamata con Luca?");
+
+        Assert.Equal([("cancel_reminder", true)], selected.Select(t => (t.Tool.Name, t.Strong)));
+    }
+
+    [Fact]
+    public void Una_domanda_che_non_parla_di_strumenti_non_ne_offre()
+    {
+        Assert.Empty(ToolSelector.Select("sì", [RealCancel, CreateReal, Summarize], "Come stai? Tutto bene?"));
+    }
+
+    [Fact]
+    public void Un_riassunto_proposto_dal_bot_e_confermato_con_un_si()
+    {
+        var selected = ToolSelector.Select("sì grazie", [Summarize], "Vuoi che ti faccia un riassunto dell'ultima ora?");
+
+        Assert.Equal([("summarize_chat", true)], selected.Select(t => (t.Tool.Name, t.Strong)));
+    }
+
     // ---------- gli strumenti veri hanno le loro regole in tool_rules.txt ----------
 
     [Fact]
@@ -118,7 +219,7 @@ public class ToolSelectorTests
     {
         var prompts = new Prompts();
         var chat = new Chat { ChatId = "1@g.us", Kind = "group", ReplyMode = "name", BotName = "Eren", SystemPrompt = "x", ErrorReply = "e", ReminderLeadMinutes = 30 };
-        ITool[] realTools = [Summarize, new CreateReminderTool(null!, null!, TimeProvider.System)]; // quando si aggiunge uno strumento vero, va aggiunto qui
+        ITool[] realTools = [Summarize, new CreateReminderTool(null!, null!, TimeProvider.System), new CancelReminderTool(null!, null!)]; // quando si aggiunge uno strumento vero, va aggiunto qui
 
         foreach (var tool in realTools)
             foreach (var strong in new[] { true, false })

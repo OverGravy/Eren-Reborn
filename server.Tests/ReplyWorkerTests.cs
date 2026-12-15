@@ -516,6 +516,149 @@ public class ReplyWorkerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Due_conferme_false_di_uno_strumento_con_un_messaggio_suo_mandano_quello_e_non_la_frase_generica()
+    {
+        _tools.Add(new AddTool("Non sono riuscito a sommare: riprova scrivendo i due numeri."));
+        _llm.Enqueue(FakeLlm.Says("Ho sommato i numeri."), FakeLlm.Says("Sì, ho sommato i numeri: fa 42."));
+
+        await SayAsync(Private, "m1", "ciao");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "il messaggio dello strumento");
+
+        Assert.Equal("Non sono riuscito a sommare: riprova scrivendo i due numeri.", _bridge.Requests[0].Text);
+        Assert.Empty(await BotMessagesAsync());                                       // non è una vera risposta: non si salva
+    }
+
+    [Fact]
+    public async Task Due_conferme_false_sui_promemoria_dicono_cosa_fare_per_crearlo()
+    {
+        _tools.Add(new CreateReminderTool(null!, null!, TimeProvider.System)); // lo strumento vero: non gira mai, il modello (finto) mente e basta
+        _llm.Enqueue(FakeLlm.Says("Ok, ho creato il promemoria."), FakeLlm.Says("Promemoria impostato, ti avviso io."));
+
+        await SayAsync(Private, "m1", "ricordami domani alle 15 di chiamare Luca");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "il messaggio per l'utente");
+
+        var text = _bridge.Requests[0].Text;
+        Assert.StartsWith("Non sono riuscito a creare il promemoria.", text);
+        Assert.Contains("domani alle 15", text);                                      // un esempio di come scriverlo
+        Assert.DoesNotContain(await ErrorReplyAsync(Private), text);
+    }
+
+    // ---------- conferme brevi: "sì" dopo una domanda del bot ----------
+
+    [Fact]
+    public async Task Un_si_dopo_una_domanda_del_bot_su_un_promemoria_offre_lo_strumento_e_mostra_l_elenco()
+    {
+        _tools.Add(new CancelReminderTool(null!, null!));
+        await AddReminderAsync(Private, "Cena da Luigi");
+        await AddBotMessageAsync(Private, "b1", "Vuoi che annulli il promemoria della cena?");
+
+        await SayAsync(Private, "m1", "sì");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "la risposta");
+
+        Assert.Equal(["cancel_reminder"], _llm.ToolsOffered[0].Select(t => t.Name));
+        Assert.Contains("Istruzioni strumenti:", _llm.Calls[0][0].Text);                       // con le sue regole
+        Assert.Matches(@"\[\d+\] Cena da Luigi", _llm.Calls[0][1].Text);                    // e l'elenco con i numeri, per annullare
+        Assert.Contains(_log.Lines, line => line.Contains("cancel_reminder(forte)") && line.Contains("risposta a una domanda del bot"));
+    }
+
+    [Fact]
+    public async Task Lo_stesso_si_senza_una_domanda_del_bot_non_offre_niente()
+    {
+        _tools.Add(new CancelReminderTool(null!, null!));
+        await AddReminderAsync(Private, "Cena da Luigi");
+        await AddBotMessageAsync(Private, "b1", "Ho annullato il promemoria della cena.");   // un'affermazione, non una domanda
+
+        await SayAsync(Private, "m1", "sì");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "la risposta");
+
+        Assert.Empty(_llm.ToolsOffered[0]);
+        Assert.DoesNotContain("risposta a una domanda del bot", string.Join("\n", _log.Lines));
+    }
+
+    [Fact]
+    public async Task Un_no_dopo_la_domanda_non_offre_lo_strumento_che_toglie()
+    {
+        _tools.Add(new CancelReminderTool(null!, null!));
+        await AddReminderAsync(Private, "Cena da Luigi");
+        await AddBotMessageAsync(Private, "b1", "Vuoi che annulli il promemoria della cena?");
+
+        await SayAsync(Private, "m1", "no");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "la risposta");
+
+        Assert.Empty(_llm.ToolsOffered[0]);
+    }
+
+    [Fact]
+    public async Task Nei_gruppi_se_un_altro_scrive_tra_la_domanda_e_il_si_il_si_non_risponde_alla_domanda()
+    {
+        _tools.Add(new CancelReminderTool(null!, null!));
+        await AddBotMessageAsync(Group, "b1", "Vuoi che annulli il promemoria della cena?");
+        await SayAsync(Group, "g1", "boh", senderId: "u2@lid", senderName: "Luca", enqueue: false);
+
+        await SayAsync(Group, "g2", "sì");
+        await Wait.UntilAsync(() => _bridge.Requests.Count >= 1, "la risposta");
+
+        Assert.Empty(_llm.ToolsOffered[0]);
+    }
+
+    // ---------- l'elenco dei promemoria nel prompt ----------
+
+    private async Task AddReminderAsync(string chatId, string text, string status = ReminderStatus.Pending, long eventAt = 2_000_000_000)
+    {
+        await using var db = await _dbFactory.CreateDbContextAsync();
+        db.Reminders.Add(new Reminder { ChatId = chatId, Text = text, Status = status, EventAt = eventAt, RemindAt = eventAt - 1800 });
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Se_si_parla_di_promemoria_il_prompt_ha_l_elenco_della_chat_e_di_nessun_altra()
+    {
+        _tools.Add(new CancelReminderTool(null!, null!));
+        await AddReminderAsync(Private, "Cena da Luigi");
+        await AddReminderAsync(Private, "Già inviato", ReminderStatus.Sent);
+        await AddReminderAsync(Private, "Annullato", ReminderStatus.Cancelled);
+        await AddReminderAsync(Group, "SEGRETO-DI-UN-ALTRA-CHAT");
+
+        await SayAsync(Private, "m1", "annulla il promemoria della cena");
+        await AnsweredAsync(1);
+
+        var user = _llm.Calls[0][1].Text;
+        Assert.Contains("Cena da Luigi", user);
+        Assert.Matches(@"\[\d+\] Cena da Luigi", user);       // con il suo numero
+        Assert.DoesNotContain("Già inviato", user);              // solo quelli in attesa
+        Assert.DoesNotContain("Annullato", user);
+        Assert.DoesNotContain("SEGRETO", user);                  // mai quelli di un'altra chat
+        Assert.DoesNotContain("Cena da Luigi", _llm.Calls[0][0].Text); // e mai nelle istruzioni
+    }
+
+    [Fact]
+    public async Task Senza_promemoria_in_attesa_il_prompt_dice_nessuno()
+    {
+        _tools.Add(new CancelReminderTool(null!, null!));
+
+        await SayAsync(Private, "m1", "annulla il promemoria della cena");
+        await AnsweredAsync(1);
+
+        Assert.Contains("Promemoria in attesa di questa chat: nessuno.", _llm.Calls[0][1].Text);
+    }
+
+    [Fact]
+    public async Task Se_non_si_parla_di_promemoria_l_elenco_non_si_carica_e_non_si_paga()
+    {
+        _tools.Add(new CancelReminderTool(null!, null!));
+        _tools.Add(new AddTool());
+        await AddReminderAsync(Private, "Cena da Luigi");
+
+        await SayAsync(Private, "m1", "somma 1 e 2");   // serve solo lo strumento delle somme
+        await AnsweredAsync(1);
+        await SayAsync(Group, "g1", "ciao come stai?");  // nessuno strumento
+        await AnsweredAsync(2);
+
+        Assert.DoesNotContain("Promemoria in attesa", _llm.Calls[0][1].Text);
+        Assert.DoesNotContain("Promemoria in attesa", _llm.Calls[1][1].Text);
+    }
+
+    [Fact]
     public async Task Il_log_dice_quali_strumenti_sono_stati_offerti_e_con_che_forza()
     {
         _tools.Add(new AddTool());

@@ -349,6 +349,8 @@ public class CreateReminderToolTests : IAsyncLifetime
     [InlineData("Ti avviso io sabato.")]
     [InlineData("Fatto! Metto la sveglia per le 7.")]
     [InlineData("Ho messo un promemoria per domani.")]
+    [InlineData("Sveglia impostata per le 7.")]
+    [InlineData("Creando ora il promemoria per sabato alle 20.")]
     [InlineData("Ok, ti ricordo di chiamare Luca martedì 15 dicembre alle 15:00. Riceverai un avviso in anticipo.")] // una risposta vera del modello, senza aver chiamato lo strumento
     [InlineData("Certo, vi ricordo di portare le carte.")]
     [InlineData("Riceverai un promemoria mezz'ora prima.")]
@@ -370,6 +372,13 @@ public class CreateReminderToolTests : IAsyncLifetime
     public void Domande_rifiuti_condizioni_e_informazioni_non_sono_conferme_false(string answer)
     {
         Assert.Null(Guards.FindFalseClaim(answer, [Real], []));
+    }
+
+    [Fact]
+    public void Se_il_modello_non_ce_la_fa_lo_strumento_ha_un_messaggio_che_dice_cosa_scrivere()
+    {
+        Assert.StartsWith("Non sono riuscito a creare il promemoria.", Real.Claims.GiveUp);
+        Assert.Contains("giorno e l'ora", Real.Claims.GiveUp);
     }
 
     [Fact]

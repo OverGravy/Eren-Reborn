@@ -23,8 +23,10 @@ namespace Eren.Server.Tools;
 /// - Objects: di cosa si parla ("promemoria"); serve insieme a un verbo.
 /// - Verbs: le forme del verbo che dichiarano l'azione: passato ("creato", "ho messo"), presente ("creo"), futuro ("creero"), cambio di stato ("impostato").
 /// - Promises: frasi che da sole promettono l'azione ("ti avviso"), senza bisogno di un oggetto.
+/// - GiveUp: cosa scrivere all'utente se il modello mente anche al secondo tentativo (al posto della frase di cortesia generica): dice cosa non è riuscito
+///   e cosa fare ("riprova scrivendo il giorno e l'ora"). Se manca, va la frase di cortesia della chat.
 /// </summary>
-public sealed record ToolClaims(string[] Objects, string[] Verbs, string[] Promises)
+public sealed record ToolClaims(string[] Objects, string[] Verbs, string[] Promises, string? GiveUp = null)
 {
     public static readonly ToolClaims None = new([], [], []);
 }
@@ -122,9 +124,14 @@ public abstract class Tool<TArgs> : ITool where TArgs : class
 /// </summary>
 public static class ToolSelector
 {
-    public static IReadOnlyList<SelectedTool> Select(string message, IEnumerable<ITool> tools)
+    private const int MaxShortReplyWords = 8;          // oltre, una risposta ha già i suoi segnali
+    private const int QuestionFreshSeconds = 15 * 60;  // una domanda di più di 15 minuti fa non vale più
+    private static readonly string[] Refusals = ["no", "non", "niente", "nulla", "mai", "neanche", "nemmeno"]; // "no" non è una conferma
+
+    /// <param name="botQuestion">se il messaggio è una risposta breve a una domanda del bot (vedi QuestionBeingAnswered), la domanda: i suoi segnali valgono anche per il messaggio</param>
+    public static IReadOnlyList<SelectedTool> Select(string message, IEnumerable<ITool> tools, string? botQuestion = null)
     {
-        var text = Normalize(message);
+        var text = Normalize(botQuestion is null ? message : message + " " + botQuestion);
         var selected = new List<SelectedTool>();
         foreach (var tool in tools)
         {
@@ -134,6 +141,30 @@ public static class ToolSelector
                 selected.Add(new SelectedTool(tool, Strong: false)); // uno strumento che toglie qualcosa non si offre mai per un segnale debole
         }
         return selected;
+    }
+
+    /// <summary>
+    /// Le conferme brevi ("sì", "quello della cena") sono STATO DELLA CONVERSAZIONE: da sole non dicono niente, ma rispondono a una domanda del bot.
+    /// Restituisce quella domanda se l'ultimo messaggio è una risposta breve (non un rifiuto) a una domanda del bot arrivata subito prima, di poco fa;
+    /// altrimenti null. Lo stato si ricava dai messaggi recenti: non c'è niente da salvare. Se tra la domanda e la risposta c'è un altro messaggio
+    /// (nei gruppi), non è più una risposta a lei.
+    /// </summary>
+    public static string? QuestionBeingAnswered(IReadOnlyList<RecentMessage> recent)
+    {
+        if (recent.Count < 2)
+            return null;
+        var reply = recent[^1];
+        var question = recent[^2];
+
+        if (reply.FromBot || !question.FromBot || !question.Text.Contains('?'))
+            return null; // la domanda dev'essere del bot, subito prima della risposta di un utente
+        if (reply.Timestamp - question.Timestamp > QuestionFreshSeconds)
+            return null;
+
+        var words = Normalize(reply.Text).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0 || words.Length > MaxShortReplyWords || Refusals.Contains(words[0]))
+            return null;
+        return question.Text;
     }
 
     /// <summary>Minuscolo, senza accenti, solo lettere e cifre separate da uno spazio: "L'ultima ORA, è" diventa "l ultima ora e".</summary>

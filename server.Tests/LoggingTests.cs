@@ -1,5 +1,7 @@
 // Test del formato dei log: la riga vuota dopo l'ultima riga di ogni messaggio, e solo lì.
 
+using System.Net.Http.Json;
+using Microsoft.Extensions.Configuration;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
@@ -95,5 +97,70 @@ public class LoggingTests
         new MessageTemplateTextFormatter(LogFormats.File).Format(sink.Events.Single(), writer);
 
         Assert.EndsWith("\n\n", writer.ToString());
+    }
+
+    // ---------- dove vanno i log ----------
+
+    private static string ReadSharing(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); // il server lo tiene aperto in scrittura
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    [Fact]
+    public void I_test_scrivono_i_log_in_una_cartella_temporanea_e_non_in_quella_vera()
+    {
+        var directory = Environment.GetEnvironmentVariable("Log__Directory");
+
+        Assert.Equal(TestSetup.LogDirectory, directory);
+        Assert.StartsWith(Path.GetTempPath(), directory);
+        Assert.DoesNotContain(Path.Combine(ProjectPaths.Root, "logs"), directory);
+    }
+
+    [Fact]
+    public async Task Il_server_scrive_il_log_nella_cartella_di_Log_Directory_e_un_messaggio_doppio_non_e_un_errore()
+    {
+        var logs = Path.Combine(Path.GetTempPath(), $"eren-log-test-{Guid.NewGuid():N}");
+        var databaseFile = Path.Combine(Path.GetTempPath(), $"eren-log-test-{Guid.NewGuid():N}.db");
+        try
+        {
+            // ConfigureAppConfiguration passa per ultimo: vince anche sul file appsettings.Local.json di chi sviluppa (UseSetting no)
+            var factory = new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+                builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Log:Directory"] = logs,
+                    ["Database:Path"] = databaseFile,
+                    ["LmStudio:Model"] = "modello-finto",
+                    ["LmStudio:ManageLmStudio"] = "false", // i test non devono MAI lanciare il vero lms
+                    ["Bot:SeedChats:0"] = "120363000000000001@g.us",
+                })));
+            await using (factory)
+            using (var client = factory.CreateClient())
+            {
+                // lo stesso messaggio due volte, come se il bridge lo consegnasse due volte: il secondo INSERT viene rifiutato dal database (previsto)
+                for (var i = 0; i < 2; i++)
+                    (await client.PostAsJsonAsync("/incoming", new
+                    {
+                        chat_id = "120363000000000001@g.us", message_id = "m1", sender_id = "u1@lid", sender_name = "Anna", text = "ciao a tutti",
+                        file_path = (string?)null, reply_to_message_id = (string?)null, timestamp = 1780000000,
+                    }, TestContext.Current.CancellationToken)).EnsureSuccessStatusCode();
+            }
+
+            var file = Assert.Single(Directory.GetFiles(logs, "server_*.log"));      // il file è nella cartella data da Log:Directory
+            var text = ReadSharing(file);
+            Assert.Contains("Avvio del server", text);
+            Assert.Contains("Messaggio doppio ignorato", text);                       // il doppione lo gestisce il codice...
+            Assert.DoesNotContain("Failed executing DbCommand", text);               // ...e non sembra un guasto
+            Assert.DoesNotContain(" ERR ", text);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            foreach (var path in new[] { databaseFile, databaseFile + "-wal", databaseFile + "-shm" })
+                File.Delete(path);
+            if (Directory.Exists(logs))
+                Directory.Delete(logs, recursive: true);
+        }
     }
 }
