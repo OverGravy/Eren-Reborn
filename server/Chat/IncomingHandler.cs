@@ -7,10 +7,14 @@ using System.Threading.Channels;
 
 namespace Eren.Server;
 
-public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, Channel<ReplyJob> queue, ILogger<IncomingHandler> logger)
+public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, Channel<ReplyJob> queue, ILogger<IncomingHandler> logger, SeenChats? seenChats = null)
 {
     // codice di SQLite per "esiste già una riga con questa chiave unica" (il doppione di chat + id messaggio)
     private const int SqliteUniqueViolation = 2067;
+
+    // ricorda una chat non registrata: per i privati il nome è quello di chi scrive, per i gruppi non si sa (lo chiede la dashboard al bridge)
+    private void Remember(IncomingMessage message, string kind) =>
+        seenChats?.Record(message.ChatId, kind == "private" ? message.SenderName : null);
 
     /// <summary>
     ///  Riceve un messaggio dal bridge e decide la risposta (BotReply senza testo = il bot tace)
@@ -31,6 +35,10 @@ public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, Channel
 
         //a) !ping e !id funzionano in qualsiasi gruppo, servono a scoprire l'id del gruppo nuovo
         //Nelle chat private anche faccio funzioanre l'id
+        // chi scrive !ping o !id è una chat che la dashboard può proporre di registrare (solo id e nome, in memoria; mai il testo)
+        if (command is "!ping" or "!id")
+            Remember(message, kind);
+
         if (command == "!ping")
         {
             logger.LogInformation("!ping nella chat {ChatId}", message.ChatId);
@@ -51,6 +59,7 @@ public sealed class IncomingHandler(IDbContextFactory<ErenDb> dbFactory, Channel
         if (chat is null)
         {
             logger.LogInformation("Messaggio ignorato: chat non registrata ({ChatId})", message.ChatId);
+            Remember(message, kind);
             return new BotReply();
         }
 

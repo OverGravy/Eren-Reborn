@@ -38,6 +38,12 @@ public static class ChatIds
 /// </summary>
 public sealed record SentMessage(string? MessageId, bool Quoted);
 
+/// <summary>Cosa dice il bridge di sé (GET /health). Reachable = false se non risponde.</summary>
+public sealed record BridgeHealth(bool Reachable, bool WhatsAppConnected, string State);
+
+/// <summary>Nome del gruppo e foto profilo (anteprima JPEG) di una chat, come li dà WhatsApp tramite il bridge. Entrambi possono mancare.</summary>
+public sealed record ChatInfo(string? Name, byte[]? Picture);
+
 /// <summary>L'invio al bridge non è riuscito (bridge spento o lento, WhatsApp non connesso, richiesta rifiutata). StatusCode è il codice HTTP, se c'è.</summary>
 public sealed class BridgeException(string message, int? statusCode = null, Exception? inner = null) : Exception(message, inner)
 {
@@ -98,6 +104,50 @@ public sealed class BridgeClient(HttpClient http, ILogger<BridgeClient> logger)
             var sent = new SentMessage(string.IsNullOrEmpty(body?.MessageId) ? null : body.MessageId, body?.Quoted ?? false);
             logger.LogInformation("Messaggio inviato: chat={ChatId} id={MessageId} lunghezza={Length} citato={Quoted}", chatId, sent.MessageId, text.Length, sent.Quoted);
             return sent;
+        }
+    }
+
+    private sealed record HealthResponse(string? Status, bool WhatsappConnected, string? WhatsappState);
+
+    private sealed record ChatInfoResponse(bool Ok, string? Name, string? Picture);
+
+    /// <summary>Lo stato del bridge (GET /health), per la dashboard. Non lancia mai: se il bridge non risponde, Reachable è false.</summary>
+    public async Task<BridgeHealth> GetHealthAsync(CancellationToken cancellation = default)
+    {
+        try
+        {
+            using var response = await http.GetAsync("/health", cancellation);
+            if (!response.IsSuccessStatusCode)
+                return new BridgeHealth(false, false, "errore");
+            var body = await response.Content.ReadFromJsonAsync<HealthResponse>(Json, cancellation);
+            return new BridgeHealth(true, body?.WhatsappConnected ?? false, body?.WhatsappState ?? "sconosciuto");
+        }
+        catch (Exception error) when (error is HttpRequestException or JsonException or NotSupportedException || (error is OperationCanceledException && !cancellation.IsCancellationRequested))
+        {
+            return new BridgeHealth(false, false, "spento");
+        }
+    }
+
+    /// <summary>
+    /// Nome del gruppo e foto profilo di una chat (GET /chat-info), per la dashboard. Restituisce null se il bridge non risponde o WhatsApp non è connesso
+    /// (chi chiede mostrerà le iniziali): non lancia mai per questo. Una foto nascosta o assente è un ChatInfo con Picture null.
+    /// </summary>
+    public async Task<ChatInfo?> GetChatInfoAsync(string chatId, CancellationToken cancellation = default)
+    {
+        try
+        {
+            using var response = await http.GetAsync("/chat-info?chat_id=" + Uri.EscapeDataString(chatId), cancellation);
+            if (!response.IsSuccessStatusCode)
+                return null;
+            var body = await response.Content.ReadFromJsonAsync<ChatInfoResponse>(Json, cancellation);
+            if (body is not { Ok: true })
+                return null;
+            return new ChatInfo(string.IsNullOrWhiteSpace(body.Name) ? null : body.Name, string.IsNullOrEmpty(body.Picture) ? null : Convert.FromBase64String(body.Picture));
+        }
+        catch (Exception error) when (error is HttpRequestException or JsonException or FormatException or NotSupportedException || (error is OperationCanceledException && !cancellation.IsCancellationRequested))
+        {
+            logger.LogInformation("Informazioni sulla chat non disponibili (chat {ChatId}): {ErrorType}", chatId, error.GetType().Name);
+            return null;
         }
     }
 }

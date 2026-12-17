@@ -17,6 +17,9 @@ ILogger<ReminderService> logger): BackgroundService
     
     public static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(30); // ogni quanto riprovare se l'invio non riesce
     public static readonly TimeSpan GiveUpAfter = TimeSpan.FromHours(1); // oltre questo ritardo dall'ora d'avviso il promemoria diventa "failed"
+    /// <summary>L'inizio di ogni messaggio di promemoria (le statistiche della dashboard distinguono così i promemoria dalle risposte).</summary>
+    public const string MessagePrefix = "⏰ Promemoria:";
+
     public static readonly TimeSpan MaxWait = TimeSpan.FromMinutes(5); // anche se non c'è niente da fare, si rilegge il dtaabse almeno ogni 5 minutui 
     private static readonly TimeZoneInfo Rome = TimeZoneInfo.FindSystemTimeZoneById("Europe/Rome");
     private static readonly CultureInfo Italian = new("it-IT");
@@ -128,7 +131,7 @@ ILogger<ReminderService> logger): BackgroundService
     // Il promemoria non lo riscrive il modello quando scade: lo manda il codice, così non serve la GPU all'ora dell'avviso
     private static string Compose(Reminder reminder, long now)
     {
-        var text = $"⏰ Promemoria: {reminder.Text}";
+        var text = $"{MessagePrefix} {reminder.Text}";
         if (reminder.EventAt - now <= 60)
             return text; // l'evento è adesso: inutile dire quando
 

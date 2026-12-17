@@ -1,0 +1,204 @@
+@page "/reminders"
+@implements IDisposable
+@inject ReminderAdmin Admin
+@inject ChatAdmin Chats
+@inject Toasts Toast
+@inject TimeProvider Clock
+
+<PageHeader Subtitle="Lo storico di tutti i promemoria creati da Eren, con quando è l'evento e quando parte l'avviso. Quelli in attesa si possono annullare.">
+    <select class="select" aria-label="Filtra per chat" value="@(_chat ?? "")" @onchange="OnChatChanged">
+        <option value="">Tutte le chat</option>
+        @foreach (var row in _chats)
+        {
+            <option value="@row.Chat.ChatId">@(row.Chat.Name ?? Fmt.ShortId(row.Chat.ChatId))</option>
+        }
+    </select>
+</PageHeader>
+
+<div class="segmented" style="margin-bottom:16px" role="tablist" aria-label="Filtra per stato">
+    <button class="@(_status is null ? "on" : "")" @onclick="() => SetStatus(null)">Tutti @Count(_counts?.Total)</button>
+    <button class="@(_status == ReminderStatus.Pending ? "on" : "")" @onclick="() => SetStatus(ReminderStatus.Pending)">In attesa @Count(_counts?.Pending)</button>
+    <button class="@(_status == ReminderStatus.Sent ? "on" : "")" @onclick="() => SetStatus(ReminderStatus.Sent)">Inviati @Count(_counts?.Sent)</button>
+    <button class="@(_status == ReminderStatus.Failed ? "on" : "")" @onclick="() => SetStatus(ReminderStatus.Failed)">Non inviati @Count(_counts?.Failed)</button>
+    <button class="@(_status == ReminderStatus.Cancelled ? "on" : "")" @onclick="() => SetStatus(ReminderStatus.Cancelled)">Annullati @Count(_counts?.Cancelled)</button>
+</div>
+
+@if (_rows is null)
+{
+    <div class="card"><div class="skeleton" style="height:200px"></div></div>
+}
+else if (_rows.Count == 0)
+{
+    <div class="card empty">
+        <Icon Name="bell" Size="44" />
+        <h2>Nessun promemoria</h2>
+        <p style="margin:6px 0 0">@(_status is null && _chat is null ? "Quando qualcuno chiederà a Eren di ricordargli qualcosa, comparirà qui." : "Nessun promemoria con questi filtri.")</p>
+    </div>
+}
+else
+{
+    <div class="table-wrap">
+        <table class="table">
+            <thead>
+                <tr><th>Evento</th><th>Avviso</th><th>Chat</th><th>Cosa ricordare</th><th>Stato</th><th></th></tr>
+            </thead>
+            <tbody>
+                @foreach (var row in _rows)
+                {
+                    var r = row.Reminder;
+                    <tr @key="r.Id">
+                        <td class="nowrap"><b>@Fmt.When(r.EventAt)</b></td>
+                        <td class="nowrap muted">@(r.RemindAt == r.EventAt ? "all'ora" : Fmt.When(r.RemindAt))</td>
+                        <td>
+                            <div class="row" style="gap:9px;flex-wrap:nowrap">
+                                <Avatar ChatId="@r.ChatId" Name="@NameOf(row)" Group="@r.ChatId.EndsWith("@g.us")" Size="28" />
+                                <span class="nowrap">@(NameOf(row) ?? Fmt.ShortId(r.ChatId))</span>
+                            </div>
+                        </td>
+                        <td class="reminder-text" title="@r.Text">@r.Text</td>
+                        <td><span class="badge @BadgeOf(r.Status)">@LabelOf(r.Status)</span></td>
+                        <td class="right">
+                            @if (r.Status == ReminderStatus.Pending)
+                            {
+                                <KebabMenu Up="@(_rows.Count > 3 && row == _rows[^1])">
+                                    <button class="danger" @onclick="() => _cancelling = row"><Icon Name="close" Size="18" />Annulla il promemoria…</button>
+                                </KebabMenu>
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+
+    @if (_total > ReminderAdmin.PageSize)
+    {
+        var pages = (_total + ReminderAdmin.PageSize - 1) / ReminderAdmin.PageSize;
+        <div class="pager">
+            <span>Pagina @(_page + 1) di @pages · @Fmt.Number(_total) promemoria</span>
+            <div class="row">
+                <button class="btn" disabled="@(_page == 0)" @onclick="() => GoToAsync(_page - 1)">Precedente</button>
+                <button class="btn" disabled="@(_page + 1 >= pages)" @onclick="() => GoToAsync(_page + 1)">Successiva</button>
+            </div>
+        </div>
+    }
+}
+
+<Modal Open="_cancelling is not null" Title="Annullare il promemoria?" OnClose="() => _cancelling = null">
+    @if (_cancelling is { } target)
+    {
+        <p class="muted">«<b>@target.Reminder.Text</b>» per <b>@(NameOf(target) ?? Fmt.ShortId(target.Reminder.ChatId))</b>, @Fmt.When(target.Reminder.EventAt). L'avviso non verrà inviato. Non si può riattivare: andrebbe ricreato nella chat.</p>
+        <div class="modal-actions">
+            <button class="btn" @onclick="() => _cancelling = null">Lascia com'è</button>
+            <button class="btn danger" @onclick="CancelAsync" disabled="@_busy">@(_busy ? "Annullo…" : "Annulla il promemoria")</button>
+        </div>
+    }
+</Modal>
+
+@code {
+    [SupplyParameterFromQuery(Name = "chat")] public string? ChatFromUrl { get; set; }
+
+    private List<ChatRow> _chats = [];
+    private List<ReminderRow>? _rows;
+    private ReminderCounts? _counts;
+    private string? _chat;
+    private string? _status;
+    private int _page;
+    private int _total;
+    private bool _busy;
+    private ReminderRow? _cancelling;
+    private readonly CancellationTokenSource _stop = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        _chat = string.IsNullOrWhiteSpace(ChatFromUrl) ? null : ChatFromUrl;
+        _chats = await Chats.ListAsync(_stop.Token);
+        await LoadAsync();
+        _ = RefreshLoopAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        var (rows, total) = await Admin.ListAsync(_chat, _status, _page, _stop.Token);
+        _rows = rows;
+        _total = total;
+        _counts = await Admin.CountsAsync(_chat, _stop.Token);
+    }
+
+    private async Task RefreshLoopAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_stop.Token))
+            {
+                if (_cancelling is not null) continue;
+                await LoadAsync();
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task OnChatChanged(ChangeEventArgs e)
+    {
+        var value = e.Value?.ToString();
+        _chat = string.IsNullOrEmpty(value) ? null : value;
+        _page = 0;
+        await LoadAsync();
+    }
+
+    private async Task SetStatus(string? status)
+    {
+        _status = status;
+        _page = 0;
+        await LoadAsync();
+    }
+
+    private async Task GoToAsync(int page)
+    {
+        _page = Math.Max(0, page);
+        await LoadAsync();
+    }
+
+    private async Task CancelAsync()
+    {
+        if (_cancelling is null) return;
+        _busy = true;
+        var result = await Admin.CancelAsync(_cancelling.Reminder.Id, _stop.Token);
+        _busy = false;
+        _cancelling = null;
+        Toast.Show(result);
+        await LoadAsync();
+    }
+
+    // ReminderRow.ChatLabel è l'id stesso quando la chat non ha un nome
+    private static string? NameOf(ReminderRow row) => row.ChatLabel == row.Reminder.ChatId ? null : row.ChatLabel;
+
+    private static string Count(int? value) => value is { } n ? $"· {n}" : "";
+
+    private static string BadgeOf(string status) => status switch
+    {
+        ReminderStatus.Pending => "warn",
+        ReminderStatus.Sent => "ok",
+        ReminderStatus.Failed => "bad",
+        _ => "",
+    };
+
+    private static string LabelOf(string status) => status switch
+    {
+        ReminderStatus.Pending => "In attesa",
+        ReminderStatus.Sent => "Inviato",
+        ReminderStatus.Failed => "Non inviato",
+        ReminderStatus.Cancelled => "Annullato",
+        _ => status,
+    };
+
+    public void Dispose()
+    {
+        _stop.Cancel();
+        _stop.Dispose();
+    }
+}

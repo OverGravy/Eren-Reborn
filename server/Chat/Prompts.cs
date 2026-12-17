@@ -14,7 +14,8 @@ public sealed record RecentMessage(string Sender, string Text, bool FromBot, lon
 public sealed record PendingReminder(long Id, string Text, long EventAt, long RemindAt);
 
 /// <param name="toolRulesFile">il file con le regole degli strumenti; se manca, quello vero (serve solo ai test, che hanno strumenti finti)</param>
-public sealed class Prompts(string? toolRulesFile = null)
+/// <param name="settings">le impostazioni della dashboard: le istruzioni generali scritte lì vincono sui file (il file resta il valore di partenza)</param>
+public sealed class Prompts(string? toolRulesFile = null, SettingsStore? settings = null)
 {
     public const int MaxMessages = 25; // quanti messaggi recenti ottiene al massimo
     private const int MaxMessageChars = 1000; // un messaggio più lungo di così si accorcia
@@ -29,8 +30,31 @@ public sealed class Prompts(string? toolRulesFile = null)
     // regole uguali per tutte le chat: si leggono una sola volta, all'avvio (un file mancante ferma il server subito)
     private readonly string _chatRules = File.ReadAllText(Path.Combine(ProjectPaths.Root, "server", "prompts", "chat_rules.txt")).Trim();
 
+    /// <summary>Le istruzioni generali del file chat_rules.txt (il "ripristina predefinito" della dashboard).</summary>
+    public string DefaultChatRules => _chatRules;
+
     // regole per gli strumenti: tool_rules.txt ha una sezione per ogni titolo "## nome": "generale" e, per ogni strumento, "nome piene" e "nome breve"
-    private readonly Dictionary<string, string> _toolRules = ReadSections(toolRulesFile ?? Path.Combine(ProjectPaths.Root, "server", "prompts", "tool_rules.txt"));
+    private readonly string _toolRulesText = File.ReadAllText(toolRulesFile ?? Path.Combine(ProjectPaths.Root, "server", "prompts", "tool_rules.txt"));
+    private (string Text, Dictionary<string, string> Sections)? _toolRulesCache; // l'ultimo testo letto e la sua divisione in sezioni
+
+    /// <summary>Il testo di tool_rules.txt (il "ripristina predefinito" della dashboard).</summary>
+    public string DefaultToolRules => _toolRulesText.Trim();
+
+    // le istruzioni valide ADESSO: quelle della dashboard se ci sono, altrimenti quelle dei file
+    private string ChatRules => settings?.Get(SettingKeys.ChatRules) ?? _chatRules;
+
+    private Dictionary<string, string> ToolRules
+    {
+        get
+        {
+            var text = settings?.Get(SettingKeys.ToolRules) ?? _toolRulesText;
+            if (_toolRulesCache is { } cache && cache.Text == text)
+                return cache.Sections;
+            var sections = ParseSections(text);
+            _toolRulesCache = (text, sections);
+            return sections;
+        }
+    }
 
     /// <param name="tools">gli strumenti offerti a questa domanda: senza strumenti non c'è nessuna regola sugli strumenti (sarebbe solo rumore e spazio sprecato)</param>
     /// <param name="reminders">i promemoria in attesa di questa chat, da mostrare al modello (lista vuota = «nessuno», scritto in modo esplicito); null = la sezione non c'è</param>
@@ -51,7 +75,7 @@ public sealed class Prompts(string? toolRulesFile = null)
         text.AppendLine($"Ti chiami {chat.BotName}.");
         text.AppendLine(chat.SystemPrompt);
         text.AppendLine(); // la lascio libera
-        text.AppendLine(_chatRules);
+        text.AppendLine(ChatRules);
         text.AppendLine();
 
         if (tools.Count > 0)
@@ -136,15 +160,32 @@ public sealed class Prompts(string? toolRulesFile = null)
         return text.ToString().TrimEnd();
     }
 
+    /// <summary>
+    /// Controlla un testo di istruzioni sugli strumenti prima di salvarlo dalla dashboard: deve avere la sezione "generale" e, per ogni strumento,
+    /// "nome piene" e "nome breve" (senza, il prompt darebbe un errore a ogni risposta). Restituisce il problema, o null se va bene.
+    /// </summary>
+    public static string? ValidateToolRules(string text, IEnumerable<string> toolNames)
+    {
+        var sections = ParseSections(text);
+        var missing = new List<string>();
+        if (!sections.ContainsKey("generale"))
+            missing.Add("generale");
+        foreach (var name in toolNames)
+            foreach (var kind in new[] { "piene", "breve" })
+                if (!sections.ContainsKey($"{name} {kind}"))
+                    missing.Add($"{name} {kind}");
+        return missing.Count == 0 ? null : "Mancano queste sezioni (ognuna comincia con una riga \"## nome\"): " + string.Join(", ", missing);
+    }
+
     private string ToolRule(string section) =>
-        _toolRules.TryGetValue(section, out var rule) ? rule : throw new InvalidOperationException($"Manca la sezione \"## {section}\" in tool_rules.txt");
+        ToolRules.TryGetValue(section, out var rule) ? rule : throw new InvalidOperationException($"Manca la sezione \"## {section}\" in tool_rules.txt");
 
     /// <summary>Legge un file diviso in sezioni: una riga "## titolo" apre una sezione, il testo fino alla prossima è il suo contenuto.</summary>
-    private static Dictionary<string, string> ReadSections(string path)
+    private static Dictionary<string, string> ParseSections(string text)
     {
         var sections = new Dictionary<string, StringBuilder>();
         StringBuilder? current = null;
-        foreach (var line in File.ReadLines(path))
+        foreach (var line in text.ReplaceLineEndings("\n").Split('\n'))
         {
             if (line.StartsWith("## "))
                 sections[line[3..].Trim()] = current = new StringBuilder();

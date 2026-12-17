@@ -1,0 +1,13 @@
+@* La riga sotto il titolo di ogni pagina: una frase che spiega a cosa serve e, a destra, i pulsanti della pagina. *@
+<div class="row" style="justify-content:space-between;align-items:flex-end;margin:4px 0 22px">
+    @if (!string.IsNullOrEmpty(Subtitle))
+    {
+        <p class="muted" style="max-width:62ch">@Subtitle</p>
+    }
+    <div class="row" style="margin-left:auto">@ChildContent</div>
+</div>
+
+@code {
+    [Parameter] public string Subtitle { get; set; } = "";
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

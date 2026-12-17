@@ -1,0 +1,31 @@
+@* Un editor di istruzioni (area di testo grande, contatore, Salva / Annulla modifiche / Ripristina): lo usano le due schede della pagina Istruzioni. *@
+<div class="stack">
+    <textarea class="code" style="min-height:420px" aria-label="Testo delle istruzioni" @bind="State.Draft" @bind:event="oninput"></textarea>
+    <div class="row" style="justify-content:space-between">
+        <span class="hint">@State.Draft.Length / @Max caratteri@(State.Dirty ? " · modifiche non salvate" : "")</span>
+    </div>
+    @if (State.Error is not null)
+    {
+        <div class="notice bad">@State.Error</div>
+    }
+    <div class="row" style="justify-content:space-between">
+        <button class="btn" @onclick="OnRestore" disabled="@(!State.Custom)" title="Torna al testo del file di partenza">Ripristina il testo di partenza…</button>
+        <div class="row">
+            <button class="btn" @onclick="Discard" disabled="@(!State.Dirty)">Annulla modifiche</button>
+            <button class="btn primary" @onclick="OnSave" disabled="@(!State.Dirty || State.Busy)">@(State.Busy ? "Salvo…" : "Salva")</button>
+        </div>
+    </div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public Eren.Server.Dashboard.Pages.SettingsInstructions.EditorState State { get; set; } = null!;
+    [Parameter] public int Max { get; set; }
+    [Parameter] public EventCallback OnSave { get; set; }
+    [Parameter] public EventCallback OnRestore { get; set; }
+
+    private void Discard()
+    {
+        State.Draft = State.Saved;
+        State.Error = null;
+    }
+}

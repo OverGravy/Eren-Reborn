@@ -12,7 +12,8 @@ namespace Eren.Server;
 /// <summary>Un lavoro in coda: rispondere al messaggio con questo id (l'id di WhatsApp) in questa chat.</summary>
 public sealed record ReplyJob(string ChatId, string MessageId);
 
-public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenDb> dbFactory, Agent agent, Prompts prompts, BridgeClient bridge, ILogger<ReplyWorker> logger) : BackgroundService
+public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenDb> dbFactory, Agent agent, Prompts prompts, BridgeClient bridge, ILogger<ReplyWorker> logger,
+    RuntimeStats? stats = null, WorkGate? gate = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stopping)
     {
@@ -21,18 +22,23 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
             // legge i lavori in ordine di arrivo; se la coda è vuota aspetta senza consumare CPU
             await foreach (var job in queue.Reader.ReadAllAsync(stopping))
             {
+                // se la dashboard sta cambiando il modello i lavori aspettano il loro turno
+                using var turn = gate is null ? null : await gate.EnterAsync(stopping);
                 var started = Stopwatch.GetTimestamp();
+                var outcome = JobOutcome.Failed;
                 try
                 {
-                    await ProcessAsync(job, stopping);
+                    outcome = await ProcessAsync(job, stopping);
                 }
                 catch (Exception error) when (error is not OperationCanceledException)
                 {
                     // un lavoro che va male non deve fermare la coda: si scrive nel log e si passa al successivo
                     logger.LogError(error, "Errore inatteso nel lavoro di risposta (chat {ChatId}, messaggio {MessageId})", job.ChatId, job.MessageId);
                 }
+                var milliseconds = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                stats?.RecordJob(outcome, milliseconds);
                 // l'ultima riga di ogni messaggio (dopo di lei il log lascia una riga vuota, vedi Logging.cs)
-                logger.LogInformation("Lavoro concluso: chat={ChatId} id={MessageId} durata={Millis} ms", job.ChatId, job.MessageId, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                logger.LogInformation("Lavoro concluso: chat={ChatId} id={MessageId} durata={Millis} ms", job.ChatId, job.MessageId, milliseconds);
             }
         }
         catch (OperationCanceledException)
@@ -41,7 +47,7 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
         }
     }
 
-    private async Task ProcessAsync(ReplyJob job, CancellationToken stopping)
+    private async Task<JobOutcome> ProcessAsync(ReplyJob job, CancellationToken stopping)
     {
         await using var db = await dbFactory.CreateDbContextAsync(stopping);
 
@@ -49,7 +55,7 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
         if (chat is null)
         {
             logger.LogWarning("Lavoro scartato: la chat {ChatId} non è più registrata", job.ChatId);
-            return;
+            return JobOutcome.Discarded;
         }
 
         var recent = await LoadRecentAsync(db, chat, stopping); // estraggo i messaggi recenti di quella chat 
@@ -80,19 +86,19 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
             // Se il modello ha mentito sull'azione di uno strumento, è la frase di quello strumento (dice cosa fare); altrimenti quella della chat
             logger.LogWarning("Il modello non ha risposto nella chat {ChatId}: {Message}", chat.ChatId, error.Message);
             await SendAsync(db, chat, job, error.UserMessage ?? chat.ErrorReply, stopping);
-            return;
+            return error.UserMessage is null ? JobOutcome.ModelError : JobOutcome.Courtesy; // con un messaggio dello strumento il modello ha risposto, ma mentendo
         }
 
         if (answer.Length == 0)
         {
             logger.LogWarning("Risposta vuota dopo la pulizia nella chat {ChatId}", chat.ChatId);
             await SendAsync(db, chat, job, chat.ErrorReply, stopping);
-            return;
+            return JobOutcome.Courtesy;
         }
 
         var (sent, replyTo) = await SendAsync(db, chat, job, answer, stopping);
         if (sent is null)
-            return; // il bridge non ha inviato: non si salva una risposta che nessuno ha ricevuto
+            return JobOutcome.NotSent; // il bridge non ha inviato: non si salva una risposta che nessuno ha ricevuto
 
         // si salva con l'id vero di WhatsApp (se il bridge non l'ha restituito, un id provvisorio)
         db.Messages.Add(new Message
@@ -107,6 +113,7 @@ public sealed class ReplyWorker(Channel<ReplyJob> queue, IDbContextFactory<ErenD
         });
         await db.SaveChangesAsync(stopping);
         logger.LogInformation("Risposta inviata: chat={ChatId} id={MessageId} lunghezza={Length} citata={Quoted}", chat.ChatId, sent.MessageId, answer.Length, sent.Quoted);
+        return JobOutcome.Answered;
     }
 
     /// <summary>

@@ -1,0 +1,70 @@
+@page "/settings/look"
+@inject SettingsAdmin Admin
+@inject SettingsStore Settings
+@inject IJSRuntime JS
+@inject Toasts Toast
+
+<PageHeader Subtitle="Come appare la dashboard: chiara, scura o quella del tuo computer, e una palette di colori. Si applica subito e si ricorda." />
+
+<section class="card" style="margin-bottom:18px">
+    <div class="card-head"><h2>Tema</h2></div>
+    <div class="segmented" role="tablist" aria-label="Tema">
+        <button class="@(_theme == "auto" ? "on" : "")" @onclick='() => ApplyAsync("auto", _palette)'><Icon Name="monitor" Size="17" /> Automatico</button>
+        <button class="@(_theme == "light" ? "on" : "")" @onclick='() => ApplyAsync("light", _palette)'><Icon Name="sun" Size="17" /> Chiaro</button>
+        <button class="@(_theme == "dark" ? "on" : "")" @onclick='() => ApplyAsync("dark", _palette)'><Icon Name="moon" Size="17" /> Scuro</button>
+    </div>
+    <p class="muted small" style="margin-top:12px">«Automatico» segue il tema del sistema operativo. Dal menu a sinistra, il pulsante con il sole o la luna li fa ruotare uno dopo l'altro.</p>
+</section>
+
+<section class="card">
+    <div class="card-head"><h2>Palette</h2></div>
+    <div class="palette-grid">
+        @foreach (var palette in Palettes)
+        {
+            <button class="palette-card @(_palette == palette.Id ? "on" : "")" @onclick="() => ApplyAsync(_theme, palette.Id)" aria-pressed="@(_palette == palette.Id ? "true" : "false")">
+                <div class="swatches">
+                    <i style="background:@palette.Main"></i>
+                    <i style="background:@palette.Second"></i>
+                    <i style="background:color-mix(in srgb, @palette.Main 30%, white)"></i>
+                    <i style="background:color-mix(in srgb, @palette.Second 30%, white)"></i>
+                </div>
+                <b>@palette.Name</b>
+                <div class="muted small">@palette.Description</div>
+            </button>
+        }
+    </div>
+</section>
+
+@code {
+    private sealed record PaletteInfo(string Id, string Name, string Description, string Main, string Second);
+
+    // i colori delle anteprime sono quelli del tema chiaro (la pagina applica poi quelli giusti per il tema in uso)
+    private static readonly PaletteInfo[] Palettes =
+    [
+        new("indigo", "Indaco", "Indaco e ciano: la predefinita", "#4f46e5", "#06b6d4"),
+        new("teal", "Petrolio", "Verde petrolio e ambra", "#0f766e", "#f59e0b"),
+        new("blue", "Blu", "Blu e viola", "#2563eb", "#a855f7"),
+        new("coral", "Corallo", "Corallo e ambra", "#d9482b", "#f59e0b"),
+    ];
+
+    private string _theme = "auto";
+    private string _palette = "indigo";
+
+    protected override void OnInitialized()
+    {
+        _theme = Look.Theme(Settings.Get(SettingKeys.Theme));
+        _palette = Look.Palette(Settings.Get(SettingKeys.Palette));
+    }
+
+    private async Task ApplyAsync(string theme, string palette)
+    {
+        var result = await Admin.SaveLookAsync(theme, palette);
+        if (!result.Ok)
+        {
+            Toast.Show(result);
+            return;
+        }
+        (_theme, _palette) = (theme, palette);
+        await JS.InvokeVoidAsync("eren.setLook", theme, palette); // cambia i colori adesso, senza ricaricare la pagina
+    }
+}

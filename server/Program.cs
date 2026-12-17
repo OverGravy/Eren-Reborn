@@ -1,6 +1,7 @@
-// Avvio del server: configurazione, log, rotte (/incoming, /health) e, più avanti, la dashboard Blazor.
+// Avvio del server: configurazione, log, rotte (/incoming, /health, /avatar) e la dashboard Blazor (pagine in Dashboard/).
 // Ascolta SOLO su 127.0.0.1.
 using Eren.Server;
+using Eren.Server.Dashboard;
 using Eren.Server.Tools;
 using System.Text.Json;
 using Microsoft.Extensions.Hosting;
@@ -9,6 +10,7 @@ using Microsoft.EntityFrameworkCore;
 using Serilog;
 using Serilog.Events;
 using System.Threading.Channels;
+using Microsoft.AspNetCore.Components;
 
 // Log di emergenza: serve se il server non riesce nemmeno ad avviarsi (per esempio una configurazione sbagliata)
 Log.Logger = new LoggerConfiguration().WriteTo.Console().CreateBootstrapLogger();
@@ -29,11 +31,13 @@ try
     builder.Host.UseSerilog(preserveStaticLogger: true, configureLogger: (context, services, logging) => logging
        .MinimumLevel.Information()
        .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning) // le richieste web in dettaglio non servono
+       .MinimumLevel.Override("System.Net.Http.HttpClient", LogEventLevel.Fatal) // le richieste HTTP in dettaglio (anche i controlli di stato della dashboard) sono rumore: i fallimenti veri li scrive il nostro codice
        .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning) // niente comandi SQL nel log
        .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Update", LogEventLevel.Fatal) // il doppione è previsto: niente stack trace nel log
        .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command", LogEventLevel.Fatal) // lo stesso per l'INSERT rifiutato: lo gestisce IncomingHandler, non deve sembrare un guasto
        .Enrich.FromLogContext()
        .Enrich.With(new GroupSeparatorEnricher()) // riga vuota dopo l'ultima riga di ogni messaggio (vedi Logging.cs)
+       .WriteTo.Sink(services.GetRequiredService<LogBuffer>()) // le ultime righe in memoria: la console della dashboard
        .WriteTo.Console(outputTemplate: LogFormats.Console)
        .WriteTo.File(
            Path.Combine(LogDirectory(context.Configuration), "server_.log"), // Serilog aggiunge la data: server_20261206.log
@@ -58,8 +62,16 @@ try
         options.UseSqlite($"Data Source={database.FullPath};Default Timeout=5");
     });
 
-    //fabbrica di app web
-    builder.WebHost.UseUrls("http://127.0.0.1:8001"); // 8001 in sviluppo, 8000 al passaggio dal vecchio backend
+    // l'indirizzo: SOLO 127.0.0.1, la porta si può cambiare con Server:Port (8001 in sviluppo, 8000 al passaggio dal vecchio backend)
+    var port = builder.Configuration.GetValue<int?>("Server:Port") ?? 8001;
+    if (port is < 1024 or > 65535)
+        throw new InvalidOperationException("Server:Port deve essere tra 1024 e 65535.");
+    builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+
+    // la dashboard: componenti Blazor in Dashboard/, con tutta la logica sul server (nessun JavaScript da scrivere, solo un file piccolo per il tema)
+    builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+    // i file di Blazor (blazor.web.js) stanno nei pacchetti: fuori dall'ambiente di sviluppo (con "dotnet run" è Production) vanno attivati a mano
+    builder.WebHost.UseStaticWebAssets();
 
     // il client per inviare messaggi al bridge: l'indirizzo e il tempo massimo vengono da Bridge:Url e Bridge:TimeoutSeconds
     builder.Services.AddHttpClient<BridgeClient>((services, client) =>
@@ -88,21 +100,64 @@ try
     builder.Services.AddSingleton<ILlm, Llm>();
     builder.Services.AddSingleton<Prompts>();
 
+    // dashboard: impostazioni, dati di esercizio in memoria e operazioni (le regole dei dati stanno nei servizi, non nelle pagine)
+    builder.Services.AddSingleton<SettingsStore>();
+    builder.Services.AddSingleton<ModelSelection>();
+    builder.Services.AddSingleton<RuntimeStats>();
+    builder.Services.AddSingleton<SeenChats>();
+    builder.Services.AddSingleton<WorkGate>();
+    builder.Services.AddSingleton<LogBuffer>();
+    builder.Services.AddSingleton<AvatarService>();
+    builder.Services.AddSingleton<ChatAdmin>();
+    builder.Services.AddSingleton<SettingsAdmin>();
+    builder.Services.AddSingleton<ReminderAdmin>();
+    builder.Services.AddSingleton<StatsService>();
+    builder.Services.AddSingleton<ModelAdmin>();
+    builder.Services.AddSingleton<SystemStatus>();
+    builder.Services.AddScoped<Toasts>(); // gli avvisi sono per scheda del browser
+    // il file di log del bridge si sceglie nel suo .env (che il backend non legge): si guardano le due cartelle possibili
+    builder.Services.AddTransient(_ => new BridgeLogTail([Path.Combine(ProjectPaths.Root, "logs", "bridge"), Path.Combine(ProjectPaths.Root, "bridge", "logs")]));
+
     var app = builder.Build();
+
+    // i file della dashboard: quelli di wwwroot (CSS e il piccolo JavaScript) e quelli di Blazor stesso (_framework/blazor.web.js); la protezione dei form
+    app.MapStaticAssets();
+    app.UseAntiforgery();
 
     // posiziona le possibili richieste su i vari path 
     app.MapGet("/health", () => new { status = "ok" });
     app.MapPost("/incoming", (IncomingMessage message, IncomingHandler handler) => handler.HandleAsync(message));
 
+    // la foto di una chat (per la dashboard): solo per le chat registrate o viste di recente; il nome del file in cache è un hash, mai l'id
+    app.MapGet("/avatar", async (string? chat_id, IDbContextFactory<ErenDb> factory, SeenChats seen, AvatarService avatars, CancellationToken cancellation) =>
+    {
+        if (ChatIds.Kind(chat_id) is null)
+            return Results.NotFound();
+        await using var db = await factory.CreateDbContextAsync(cancellation);
+        if (!await db.Chats.AnyAsync(c => c.ChatId == chat_id, cancellation) && !seen.Contains(chat_id!))
+            return Results.NotFound();
+
+        var picture = await avatars.GetPictureAsync(chat_id!, cancellation);
+        return picture is null ? Results.NotFound() : Results.File(picture, "image/jpeg"); // senza foto: la pagina mostra le iniziali
+    });
+
+    app.MapRazorComponents<App>().AddInteractiveServerRenderMode();
+
     // dove sta il database
     var databasePath = app.Services.GetRequiredService<IOptions<DatabaseSettings>>().Value.FullPath;
     // log diavvio 
-    app.Logger.LogInformation("Avvio del server su 127.0.0.1:8001. Database: {Database}. Log: {LogDirectory}", databasePath, LogDirectory(app.Configuration));
+    app.Logger.LogInformation("Avvio del server su 127.0.0.1:{Port}. Database: {Database}. Log: {LogDirectory}", port, databasePath, LogDirectory(app.Configuration));
     // esegue la migrazione all'avvio 
     var dbFactory = app.Services.GetRequiredService<IDbContextFactory<ErenDb>>();
     await ErenDb.MigrateAsync(dbFactory);
-    var seeded = await ErenDb.SeedChatsAsync(dbFactory, app.Services.GetRequiredService<IOptions<BotSettings>>().Value);
+    var settings = app.Services.GetRequiredService<SettingsStore>();
+    var seeded = await ErenDb.SeedChatsAsync(dbFactory, app.Services.GetRequiredService<IOptions<BotSettings>>().Value, settings);
+    // il modello scelto dalla dashboard (se c'è) vince su LmStudio:Model
+    if (settings.Get(SettingKeys.Model) is { Length: > 0 } savedModel)
+        app.Services.GetRequiredService<ModelSelection>().Set(savedModel);
     app.Logger.LogInformation("Chat create dalla configurazione (Bot:SeedChats): {Count}", seeded);
+    if (seeded == 0 && app.Services.GetRequiredService<IOptions<BotSettings>>().Value.SeedChats.Length > 0)
+        app.Logger.LogInformation("Bot:SeedChats ignorato: il database ha già delle chat (si gestiscono dalla dashboard)");
 
     // lo crea ora: se chat_rules.txt manca, il server si ferma all'avvio e non al primo messaggio
     app.Services.GetRequiredService<Prompts>();

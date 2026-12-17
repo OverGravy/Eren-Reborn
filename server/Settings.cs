@@ -39,7 +39,7 @@ public sealed record LmStudioSettings
 {
 
     [Required, Url]
-    public string BaseUrl = "http://127.0.0.1:1234/v1";
+    public string BaseUrl { get; init; } = "http://127.0.0.1:1234/v1"; // una proprietà, non un campo: il lettore delle impostazioni ignora i campi
 
     [Required]
     public string Model { get; init; } = "";
@@ -64,7 +64,7 @@ public sealed record LmStudioSettings
 }
 
 
-/// <summary>Impostazioni del bot: l'admin e le chat da registrare finché non c'è la dashboard (fase 6).</summary>
+/// <summary>Impostazioni del bot: l'admin e, facoltativo, un elenco di chat per il PRIMO avvio (a database senza chat); poi le chat si gestiscono dalla dashboard.</summary>
 public sealed record BotSettings : IValidatableObject
 {
     public string? AdminChatId { get; init; }

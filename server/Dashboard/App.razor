@@ -1,0 +1,29 @@
+@* La pagina radice (HTML): sta fuori dalla parte interattiva e legge tema e palette dalle impostazioni, così il primo disegno ha già i colori giusti. *@
+@inject SettingsStore Settings
+
+<!DOCTYPE html>
+<html lang="it" data-theme="@Theme" data-palette="@Palette">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <base href="/" />
+    <title>Eren · Dashboard</title>
+    <link rel="stylesheet" href="dashboard.css" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%234f46e5'/%3E%3Ctext x='32' y='45' font-family='Arial' font-weight='800' font-size='38' text-anchor='middle' fill='white'%3EE%3C/text%3E%3C/svg%3E" />
+    <HeadOutlet @rendermode="PageMode" />
+</head>
+<body>
+    <Routes @rendermode="PageMode" />
+    <script src="_framework/blazor.web.js"></script>
+    <script src="dashboard.js"></script>
+</body>
+</html>
+
+@code {
+    // niente pre-disegno: le pagine caricano i dati una volta sola, quando la connessione è pronta (altrimenti ogni query girerebbe due volte)
+    private static readonly IComponentRenderMode PageMode = new InteractiveServerRenderMode(prerender: false);
+
+    private string Theme => Look.Theme(Settings.Get(SettingKeys.Theme));
+    private string Palette => Look.Palette(Settings.Get(SettingKeys.Palette));
+}

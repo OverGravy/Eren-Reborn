@@ -1,9 +1,9 @@
-// Server HTTP locale del bridge: espone POST /send e GET /health (contratto in docs/API.md).
+// Server HTTP locale del bridge: espone POST /send, GET /health e GET /chat-info (contratto in docs/API.md).
 // Ascolta SOLO su 127.0.0.1: non è raggiungibile da altri computer.
 // Non contiene la logica del bot: invia soltanto ciò che il backend chiede.
 
 import http from "node:http";
-import { isSupportedChat } from "./chats.js";
+import { isGroupChat, isSupportedChat } from "./chats.js";
 import { logger } from "./logger.js";
 import { findMessage, rememberMessage } from "./messageCache.js";
 import { getConnectionState, getSock, isConnected } from "./whatsapp.js";
@@ -16,6 +16,30 @@ const HOST = "127.0.0.1";
 
 // dimensione massima del corpo di una richiesta (100kb bastano per un testo)
 const MAX_BODY_BYTES = 100 * 1024;
+
+// la foto profilo: dimensione massima accettata e tempo massimo per scaricarla
+const MAX_PICTURE_BYTES = 300 * 1024;
+const PICTURE_TIMEOUT_MS = 8000;
+
+// vero se l'indirizzo di una foto è https e sta su un host di WhatsApp (il bridge non scarica da altri posti, qualunque cosa risponda Baileys)
+export function isAllowedPictureUrl(pictureUrl) {
+    try {
+        const url = new URL(pictureUrl);
+        return url.protocol === "https:" && [".whatsapp.net", ".whatsapp.com", ".fbcdn.net"].some((suffix) => url.hostname.endsWith(suffix));
+    } catch {
+        return false;
+    }
+}
+
+// scarica la foto e restituisce i byte; i test ne passano una versione finta a startServer
+async function realFetchPicture(pictureUrl) {
+    if (!isAllowedPictureUrl(pictureUrl)) throw new Error("indirizzo della foto non ammesso");
+    const response = await fetch(pictureUrl, { signal: AbortSignal.timeout(PICTURE_TIMEOUT_MS) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > MAX_PICTURE_BYTES) throw new Error("foto troppo grande");
+    return bytes;
+}
 
 //funzione che risponde con un oggetto json e il codice http indicato ad una richiesta 
 function sendJson(res, statusCode, data) {
@@ -98,9 +122,44 @@ async function handleSend(req, res, whatsapp) {
 
 }
 
+// funzione che gestisce GET /chat-info?chat_id=...: il nome del gruppo (i contatti privati non hanno un nome noto al bridge) e la foto profilo
+// in anteprima, in base64. Serve alla dashboard del backend. Se la foto non c'è (privacy, nessuna foto) "picture" è null: è normale.
+async function handleChatInfo(url, res, whatsapp, fetchPicture) {
+    const chatId = url.searchParams.get("chat_id");
+    if (!isSupportedChat(chatId)) {
+        return sendJson(res, 400, { ok: false, error: "chat_id mancante o non valido" });
+    }
+
+    const sock = whatsapp.getSock();
+    if (!sock || !whatsapp.isConnected()) {
+        return sendJson(res, 503, { ok: false, error: "WhatsApp non connesso" });
+    }
+
+    let name = null;
+    if (isGroupChat(chatId)) {
+        try {
+            name = (await sock.groupMetadata(chatId))?.subject ?? null;
+        } catch (error) {
+            logger.warn(`/chat-info: nome del gruppo non disponibile (chat=${chatId}): ${error.message}`);
+        }
+    }
+
+    let picture = null;
+    try {
+        const pictureUrl = await sock.profilePictureUrl(chatId, "preview");
+        if (pictureUrl) picture = (await fetchPicture(pictureUrl)).toString("base64");
+    } catch (error) {
+        // nessuna foto, foto nascosta dalla privacy o scaricamento fallito: la dashboard mostrerà le iniziali
+        logger.info(`/chat-info: nessuna foto per chat=${chatId} (${error.message})`);
+    }
+
+    return sendJson(res, 200, { ok: true, name, picture });
+}
+
 // function che gestisce le richieste variae smistandole per path
-async function handleRequest(req, res, whatsapp) {
-    const { pathname } = new URL(req.url, `http://${HOST}`);
+async function handleRequest(req, res, whatsapp, fetchPicture) {
+    const url = new URL(req.url, `http://${HOST}`);
+    const { pathname } = url;
 
     // handle della richiesta su health
     if (pathname === "/health") {
@@ -115,15 +174,21 @@ async function handleRequest(req, res, whatsapp) {
         return handleSend(req, res, whatsapp);
     }
 
+    // handle di chat-info
+    if (pathname === "/chat-info") {
+        if (req.method !== "GET") return sendJson(res, 405, { error: "Metodo non consentito" });
+        return handleChatInfo(url, res, whatsapp, fetchPicture);
+    }
+
     return sendJson(res, 404, { error: "Percorso non trovato" });
 }
 
 
 // avvia il server su 127.0.0.1 e sulla porta BRIDGE PORT, di default 3001
-// (whatsapp e port si passano solo nei test: con un WhatsApp finto si prova anche l'invio riuscito)
-export function startServer({ whatsapp = realWhatsApp, port = Number(process.env.BRIDGE_PORT) || 3001 } = {}) {
+// (whatsapp, port e fetchPicture si passano solo nei test: con un WhatsApp finto si prova anche l'invio riuscito)
+export function startServer({ whatsapp = realWhatsApp, port = Number(process.env.BRIDGE_PORT) || 3001, fetchPicture = realFetchPicture } = {}) {
     const server = http.createServer((req, res) => {
-        handleRequest(req, res, whatsapp).catch((error) => {
+        handleRequest(req, res, whatsapp, fetchPicture).catch((error) => {
             logger.error(error, "Errore inatteso nel server HTTP");
             if (!res.headersSent) {
                 sendJson(res, 500, { ok: false, error: "Errore interno" });

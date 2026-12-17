@@ -21,6 +21,8 @@ public class ReplyWorkerTests : IAsyncLifetime
     private readonly FakeBridgeHandler _bridge = new();
     private readonly ListLogger<ReplyWorker> _log = new();
     private readonly Channel<ReplyJob> _queue = Channel.CreateUnbounded<ReplyJob>();
+    private readonly RuntimeStats _stats = new();   // i contatori «dall'avvio» della dashboard
+    private readonly WorkGate _gate = new();        // il semaforo che la dashboard prende per cambiare il modello
     private ServiceProvider _services = null!;
     private IDbContextFactory<ErenDb> _dbFactory = null!;
     private ReplyWorker _worker = null!;
@@ -34,7 +36,7 @@ public class ReplyWorkerTests : IAsyncLifetime
         await ErenDb.SeedChatsAsync(_dbFactory, new BotSettings { SeedChats = [Group, Private] });
 
         var bridge = new BridgeClient(new HttpClient(_bridge) { BaseAddress = new Uri("http://127.0.0.1:3001") }, NullLogger<BridgeClient>.Instance);
-        _worker = new ReplyWorker(_queue, _dbFactory, new Agent(_llm, _tools, NullLogger<Agent>.Instance), new Prompts(TestToolRules.File), bridge, _log);
+        _worker = new ReplyWorker(_queue, _dbFactory, new Agent(_llm, _tools, NullLogger<Agent>.Instance, _stats), new Prompts(TestToolRules.File), bridge, _log, _stats, _gate);
         await _worker.StartAsync(CancellationToken.None);
     }
 
@@ -390,6 +392,70 @@ public class ReplyWorkerTests : IAsyncLifetime
 
         var prompt = UserPrompt();
         Assert.Equal(1, new System.Text.RegularExpressions.Regex("</messaggi>").Count(prompt)); // resta solo quello vero in fondo
+    }
+
+    // ---------- i contatori e il semaforo della dashboard ----------
+
+    [Fact]
+    public async Task Una_risposta_data_entra_nei_contatori_con_il_suo_tempo()
+    {
+        await SayAsync(Private, "m1", "ciao");
+        await AnsweredAsync(1);
+
+        await Wait.UntilAsync(() => _stats.Snapshot().Answers == 1, "il contatore delle risposte");
+        var snapshot = _stats.Snapshot();
+        Assert.Equal((1, 0, 0, 0), (snapshot.Answers, snapshot.Courtesy, snapshot.ModelErrors, snapshot.NotSent));
+        Assert.True(snapshot.AverageMs >= 0 && snapshot.MaxMs >= 0);
+    }
+
+    [Fact]
+    public async Task Un_errore_del_modello_conta_come_errore_e_come_frase_di_cortesia_ma_non_come_risposta()
+    {
+        _llm.Error = new LlmException("errore finto del modello");
+
+        await SayAsync(Private, "m1", "ciao");
+        await Wait.UntilAsync(() => _stats.Snapshot().ModelErrors == 1, "l'errore del modello contato");
+
+        var snapshot = _stats.Snapshot();
+        Assert.Equal((0, 1, 1), (snapshot.Answers, snapshot.Courtesy, snapshot.ModelErrors));
+    }
+
+    [Fact]
+    public async Task Se_il_bridge_non_invia_la_risposta_conta_come_non_inviata()
+    {
+        _bridge.Status = HttpStatusCode.ServiceUnavailable;
+
+        await SayAsync(Private, "m1", "ciao");
+        await Wait.UntilAsync(() => _stats.Snapshot().NotSent == 1, "il mancato invio contato");
+
+        Assert.Equal(0, _stats.Snapshot().Answers); // una risposta che nessuno ha ricevuto non è una risposta data
+    }
+
+    [Fact]
+    public async Task Gli_strumenti_usati_si_contano_per_nome()
+    {
+        _tools.Add(new AddTool());
+        _tools.Add(new BrokenTool());
+        _llm.Enqueue(FakeLlm.AsksFor(("c1", "add_numbers", """{"a":1,"b":2}""")), FakeLlm.Says("Fa 3"));
+        await SayAsync(Private, "m1", "quanto fa 1 + 2?");
+        await AnsweredAsync(1);
+
+        Assert.Equal(new ToolCount(1, 0), _stats.Snapshot().Tools["add_numbers"]);
+    }
+
+    [Fact]
+    public async Task Mentre_il_semaforo_e_preso_per_esempio_per_cambiare_il_modello_nessuna_risposta_parte()
+    {
+        var turn = await _gate.EnterAsync(TestContext.Current.CancellationToken); // la dashboard sta cambiando il modello
+
+        await SayAsync(Private, "m1", "ciao");
+        await Task.Delay(300, TestContext.Current.CancellationToken);
+        Assert.Empty(_llm.Calls);     // il lavoratore aspetta: il modello non viene chiamato
+        Assert.Empty(_bridge.Requests);
+
+        turn.Dispose();
+        await AnsweredAsync(1);       // appena il cambio finisce, il lavoro in coda parte da solo
+        Assert.False(_gate.IsBusy);
     }
 
     // ---------- strumenti ----------

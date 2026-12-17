@@ -1,0 +1,362 @@
+@page "/chats"
+@implements IDisposable
+@inject ChatAdmin Admin
+@inject SeenChats Seen
+@inject AvatarService Avatars
+@inject Toasts Toast
+@inject TimeProvider Clock
+@inject IJSRuntime JS
+
+<PageHeader>
+    <div class="search"><Icon Name="search" Size="17" /><input type="search" placeholder="Cerca per nome o id" @bind="Search" @bind:event="oninput" /></div>
+    <button class="btn primary" @onclick="OpenAdd"><Icon Name="plus" Size="18" />Aggiungi chat</button>
+</PageHeader>
+
+@if (_rows is null)
+{
+    <div class="card"><div class="skeleton" style="height:220px"></div></div>
+}
+else if (_rows.Count == 0)
+{
+    <div class="card empty">
+        <Icon Name="chat" Size="44" />
+        <h2>Nessuna chat registrata</h2>
+        <p style="margin:6px 0 18px">Aggiungi la prima: Eren risponderà solo lì.</p>
+        <button class="btn primary" @onclick="OpenAdd"><Icon Name="plus" Size="18" />Aggiungi chat</button>
+    </div>
+}
+else
+{
+    var now = Clock.GetUtcNow();
+    var shown = Filtered().ToList();
+    <div class="table-wrap">
+        <table class="table">
+            <thead>
+                <tr><th>Chat</th><th class="col-md">Tipo</th><th class="col-md">Risponde</th><th class="col-bot">Nome del bot</th><th class="num col-md">Messaggi</th><th class="col-md">Ultima attività</th><th class="col-md">Promemoria</th><th></th></tr>
+            </thead>
+            <tbody>
+                @foreach (var row in shown)
+                {
+                    var chat = row.Chat;
+                    var isGroup = chat.Kind == "group";
+                    <tr @key="chat.ChatId">
+                        <td>
+                            <div class="cell-chat">
+                                <Avatar ChatId="@chat.ChatId" Name="@chat.Name" Group="isGroup" Size="44" />
+                                <div class="names"><b>@(chat.Name ?? "Senza nome")</b><span>@chat.ChatId</span></div>
+                            </div>
+                        </td>
+                        <td class="col-md"><span class="badge @(isGroup ? "accent" : "info")">@(isGroup ? "Gruppo" : "Contatto")</span></td>
+                        <td class="col-md"><span class="badge">@(chat.ReplyMode == "name" ? "Per nome" : "Sempre")</span></td>
+                        <td class="col-bot">@chat.BotName</td>
+                        <td class="num col-md">@Fmt.Number(row.Messages)</td>
+                        <td class="muted nowrap col-md">@(row.LastMessageAt is { } last ? Fmt.Ago(last, now) : "–")</td>
+                        <td class="col-md">
+                            @if (row.PendingReminders > 0)
+                            {
+                                <a class="badge warn" href="reminders?chat=@Uri.EscapeDataString(chat.ChatId)" style="text-decoration:none"><Icon Name="bell" Size="13" />@row.PendingReminders in attesa</a>
+                            }
+                            else
+                            {
+                                <span class="muted">–</span>
+                            }
+                        </td>
+                        <td class="right">
+                            <KebabMenu Up="@(shown.Count > 3 && row == shown[^1])">
+                                <button @onclick="() => OpenEdit(chat)"><Icon Name="edit" Size="18" />Modifica le impostazioni</button>
+                                <a href="reminders?chat=@Uri.EscapeDataString(chat.ChatId)"><Icon Name="bell" Size="18" />Promemoria di questa chat</a>
+                                <button @onclick="() => CopyIdAsync(chat.ChatId)"><Icon Name="copy" Size="18" />Copia l'id</button>
+                                <hr />
+                                <button class="danger" @onclick="() => OpenRemove(row)"><Icon Name="trash" Size="18" />Rimuovi la chat…</button>
+                            </KebabMenu>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+        @if (shown.Count == 0)
+        {
+            <div class="empty"><p>Nessuna chat corrisponde a «@Search».</p></div>
+        }
+    </div>
+}
+
+@* ---------- modifica (pannello a destra) ---------- *@
+<Modal Open="_edit is not null" Side="true" Title="Impostazioni della chat" OnClose="CloseEdit">
+    @if (_edit is not null)
+    {
+        <div class="row" style="margin-bottom:18px">
+            <Avatar ChatId="@_edit.ChatId" Name="@_edit.Name" Group="@_edit.ChatId.EndsWith("@g.us")" Size="46" />
+            <div><b>@(_edit.Name ?? "Senza nome")</b><div class="muted small mono">@_edit.ChatId</div></div>
+        </div>
+        <div class="stack">
+            <div class="field"><label for="e-name">Nome (solo per riconoscerla qui)</label><input id="e-name" type="text" maxlength="@ChatAdmin.MaxName" @bind="_edit.Name" /></div>
+            <div class="field">
+                <label for="e-mode">Quando risponde</label>
+                <select id="e-mode" @bind="_edit.ReplyMode">
+                    <option value="name">Solo quando lo chiamano per nome (consigliato per i gruppi)</option>
+                    <option value="always">Sempre (consigliato per i contatti)</option>
+                </select>
+            </div>
+            <div class="field"><label for="e-bot">Nome del bot in questa chat</label><input id="e-bot" type="text" maxlength="@ChatAdmin.MaxBotName" @bind="_edit.BotName" /><span class="hint">È il nome con cui si presenta e con cui lo si chiama nei gruppi.</span></div>
+            <div class="field"><label for="e-lead">Anticipo predefinito dei promemoria (minuti)</label><input id="e-lead" type="number" min="0" max="@ChatAdmin.MaxLeadMinutes" @bind="_edit.ReminderLeadMinutes" /><span class="hint">Quanto prima dell'evento arriva l'avviso, se chi lo chiede non dice altro. 0 = all'ora dell'evento.</span></div>
+            <div class="field"><label for="e-error">Frase quando il modello non risponde</label><textarea id="e-error" style="min-height:70px" @bind="_edit.ErrorReply"></textarea></div>
+            <div class="field"><label for="e-prompt">Prompt della chat</label><textarea id="e-prompt" class="code" style="min-height:240px" @bind="_edit.SystemPrompt"></textarea><span class="hint">Le istruzioni specifiche di questa chat. Data, ora e regole generali le aggiunge il codice.</span></div>
+            @if (_editError is not null)
+            {
+                <div class="notice bad">@_editError</div>
+            }
+        </div>
+        <div class="modal-actions">
+            <button class="btn" @onclick="CloseEdit">Annulla</button>
+            <button class="btn primary" @onclick="SaveEditAsync" disabled="@_busy">@(_busy ? "Salvo…" : "Salva")</button>
+        </div>
+    }
+</Modal>
+
+@* ---------- aggiungi ---------- *@
+<Modal Open="_adding" Title="Aggiungi una chat" OnClose="CloseAdd">
+    <div class="stack">
+        <p class="muted small">Scrivi <code>!id</code> nella chat per conoscere il suo id, oppure scegli una chat che ha scritto di recente.</p>
+        @if (Seen.Recent().Count > 0)
+        {
+            <div class="field">
+                <span class="label">Hanno scritto di recente (non registrate)</span>
+                <div class="seen-list">
+                    @foreach (var seen in Seen.Recent())
+                    {
+                        <button class="seen-item" @onclick="() => PickSeenAsync(seen)">
+                            <Avatar ChatId="@seen.ChatId" Name="@seen.Name" Group="@seen.ChatId.EndsWith("@g.us")" Size="36" />
+                            <span class="grow" style="min-width:0"><b style="display:block">@(seen.Name ?? "Senza nome")</b><span class="muted small mono">@seen.ChatId</span></span>
+                            <span class="muted small">@Fmt.Ago(seen.LastSeen.ToUnixTimeSeconds(), Clock.GetUtcNow())</span>
+                        </button>
+                    }
+                </div>
+            </div>
+        }
+        <div class="field"><label for="a-id">Id della chat</label><input id="a-id" type="text" placeholder="1203630…@@g.us, 39333…@@s.whatsapp.net oppure …@@lid" @bind="_addId" @bind:event="oninput" /></div>
+        <div class="field">
+            <label for="a-name">Nome (facoltativo)</label>
+            <div class="row" style="flex-wrap:nowrap">
+                <input id="a-name" type="text" maxlength="@ChatAdmin.MaxName" @bind="_addName" />
+                <button class="btn" @onclick="LookUpNameAsync" disabled="@(_lookingUp || ChatIds.Kind(_addId.Trim()) is null)" title="Chiede a WhatsApp, tramite il bridge, il nome del gruppo">@if (_lookingUp) { <span class="spinner"></span> } else { <Icon Name="refresh" Size="17" /> }Da WhatsApp</button>
+            </div>
+        </div>
+        @if (_addError is not null)
+        {
+            <div class="notice bad">@_addError</div>
+        }
+    </div>
+    <div class="modal-actions">
+        <button class="btn" @onclick="CloseAdd">Annulla</button>
+        <button class="btn primary" @onclick="AddAsync" disabled="@(_busy || string.IsNullOrWhiteSpace(_addId))">@(_busy ? "Aggiungo…" : "Aggiungi")</button>
+    </div>
+</Modal>
+
+@* ---------- rimuovi ---------- *@
+<Modal Open="_removing is not null" Title="Rimuovere la chat?" OnClose="CloseRemove">
+    @if (_removing is { } target)
+    {
+        <div class="row" style="margin-bottom:14px">
+            <Avatar ChatId="@target.Chat.ChatId" Name="@target.Chat.Name" Group="@(target.Chat.Kind == "group")" Size="42" />
+            <div><b>@(target.Chat.Name ?? "Senza nome")</b><div class="muted small mono">@target.Chat.ChatId</div></div>
+        </div>
+        <p class="muted">Eren smetterà di rispondere in questa chat e i suoi <b>@target.PendingReminders promemoria in attesa</b> (e quelli già passati) verranno cancellati. Cosa facciamo dei <b>@Fmt.Number(target.Messages) messaggi</b>?</p>
+        <div class="stack" style="margin-top:16px">
+            <label class="choice @(!_deleteMessages ? "on" : "")"><input type="radio" name="del" checked="@(!_deleteMessages)" @onchange="() => _deleteMessages = false" /><div><b>Tieni i messaggi</b><span>Restano nel database: se riaggiungi la chat, Eren ritrova la storia.</span></div></label>
+            <label class="choice danger @(_deleteMessages ? "on" : "")"><input type="radio" name="del" checked="@_deleteMessages" @onchange="() => _deleteMessages = true" /><div><b>Cancella anche i messaggi</b><span>Non si può annullare: spariscono per sempre.</span></div></label>
+        </div>
+        <div class="modal-actions">
+            <button class="btn" @onclick="CloseRemove">Annulla</button>
+            <button class="btn danger" @onclick="RemoveAsync" disabled="@_busy">@(_busy ? "Rimuovo…" : _deleteMessages ? "Rimuovi tutto" : "Rimuovi la chat")</button>
+        </div>
+    }
+</Modal>
+
+@code {
+    private List<ChatRow>? _rows;
+    private string _search = "";
+    private bool _busy;
+
+    // modifica
+    private ChatDraft? _edit;
+    private string? _editError;
+
+    // aggiungi
+    private bool _adding;
+    private string _addId = "";
+    private string? _addName;
+    private string? _addError;
+    private bool _lookingUp;
+
+    // rimuovi
+    private ChatRow? _removing;
+    private bool _deleteMessages;
+
+    private readonly CancellationTokenSource _stop = new();
+
+    private string Search
+    {
+        get => _search;
+        set => _search = value ?? "";
+    }
+
+    private sealed class ChatDraft
+    {
+        public string ChatId { get; set; } = "";
+        public string? Name { get; set; }
+        public string ReplyMode { get; set; } = "name";
+        public string BotName { get; set; } = "";
+        public string SystemPrompt { get; set; } = "";
+        public string ErrorReply { get; set; } = "";
+        public int ReminderLeadMinutes { get; set; }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadAsync();
+        _ = RefreshLoopAsync();
+    }
+
+    private async Task LoadAsync() => _rows = await Admin.ListAsync(_stop.Token);
+
+    private async Task RefreshLoopAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_stop.Token))
+            {
+                if (_edit is not null || _removing is not null) // non si ridisegna sotto le mani di chi sta scrivendo
+                    continue;
+                await LoadAsync();
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private IEnumerable<ChatRow> Filtered() =>
+        string.IsNullOrWhiteSpace(_search)
+            ? _rows!
+            : _rows!.Where(r => (r.Chat.Name ?? "").Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || r.Chat.ChatId.Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || r.Chat.BotName.Contains(_search, StringComparison.OrdinalIgnoreCase));
+
+    private async Task CopyIdAsync(string chatId)
+    {
+        var ok = await JS.InvokeAsync<bool>("eren.copy", chatId);
+        Toast.Show(ok ? "Id copiato negli appunti." : "Non sono riuscito a copiare: selezionalo a mano.", ok);
+    }
+
+    // ---- modifica ----
+    private void OpenEdit(Chat chat)
+    {
+        _editError = null;
+        _edit = new ChatDraft
+        {
+            ChatId = chat.ChatId, Name = chat.Name, ReplyMode = chat.ReplyMode, BotName = chat.BotName,
+            SystemPrompt = chat.SystemPrompt, ErrorReply = chat.ErrorReply, ReminderLeadMinutes = chat.ReminderLeadMinutes,
+        };
+    }
+
+    private void CloseEdit() => _edit = null;
+
+    private async Task SaveEditAsync()
+    {
+        if (_edit is null) return;
+        _busy = true;
+        var result = await Admin.UpdateAsync(new ChatEdit(_edit.ChatId, _edit.Name, _edit.ReplyMode, _edit.BotName, _edit.SystemPrompt, _edit.ErrorReply, _edit.ReminderLeadMinutes), _stop.Token);
+        _busy = false;
+        if (!result.Ok)
+        {
+            _editError = result.Message; // la finestra resta aperta con il motivo
+            return;
+        }
+        _edit = null;
+        Toast.Show(result);
+        await LoadAsync();
+    }
+
+    // ---- aggiungi ----
+    private void OpenAdd()
+    {
+        _addId = "";
+        _addName = null;
+        _addError = null;
+        _adding = true;
+    }
+
+    private void CloseAdd() => _adding = false;
+
+    private async Task PickSeenAsync(SeenChat seen)
+    {
+        _addId = seen.ChatId;
+        _addName = seen.Name;
+        _addError = null;
+        if (_addName is null)
+            await LookUpNameAsync(); // un gruppo non ha il nome del mittente: lo chiedo al bridge
+    }
+
+    private async Task LookUpNameAsync()
+    {
+        var id = _addId.Trim();
+        if (ChatIds.Kind(id) is null) return;
+        _lookingUp = true;
+        try
+        {
+            var info = await Avatars.GetInfoAsync(id, _stop.Token);
+            if (info?.Name is { } name)
+                _addName = name;
+            else
+                Toast.Show(info is null ? "Il bridge non risponde: scrivi tu il nome." : "WhatsApp non dà un nome per questa chat: scrivilo tu.", false);
+        }
+        finally
+        {
+            _lookingUp = false;
+        }
+    }
+
+    private async Task AddAsync()
+    {
+        _busy = true;
+        var result = await Admin.AddAsync(_addId, _addName, _stop.Token);
+        _busy = false;
+        if (!result.Ok)
+        {
+            _addError = result.Message;
+            return;
+        }
+        _adding = false;
+        Toast.Show(result);
+        await LoadAsync();
+    }
+
+    // ---- rimuovi ----
+    private void OpenRemove(ChatRow row)
+    {
+        _deleteMessages = false; // il predefinito è sempre la scelta che non cancella niente
+        _removing = row;
+    }
+
+    private void CloseRemove() => _removing = null;
+
+    private async Task RemoveAsync()
+    {
+        if (_removing is null) return;
+        _busy = true;
+        var result = await Admin.RemoveAsync(_removing.Chat.ChatId, _deleteMessages, _stop.Token);
+        _busy = false;
+        _removing = null;
+        Toast.Show(result);
+        await LoadAsync();
+    }
+
+    public void Dispose()
+    {
+        _stop.Cancel();
+        _stop.Dispose();
+    }
+}

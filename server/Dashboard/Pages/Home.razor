@@ -1,0 +1,184 @@
+@page "/"
+@implements IDisposable
+@inject StatsService StatsService
+@inject RuntimeStats Runtime
+@inject SystemStatus Status
+@inject TimeProvider Clock
+
+@if (_stats is null || _runtime is null || _system is null)
+{
+    <div class="grid cols-4">
+        @for (var i = 0; i < 4; i++)
+        {
+            <div class="card"><div class="skeleton" style="height:130px"></div></div>
+        }
+    </div>
+}
+else
+{
+    var now = Clock.GetUtcNow();
+    <section class="hero">
+        <h2>@Greeting(now)</h2>
+        <p>@Summary()</p>
+        <div class="chips">
+            <span class="chip"><span class="dot ok"></span>Backend attivo da @Fmt.Duration(now - _runtime.StartedAt)</span>
+            <span class="chip"><span class="dot @BridgeDot"></span>WhatsApp: @BridgeText</span>
+            <span class="chip"><span class="dot @LmDot"></span>@LmText</span>
+            <span class="chip"><Icon Name="send" Size="15" />Coda: @(_system.Queue == 0 && !_system.Busy ? "libera" : $"{_system.Queue} in attesa{(_system.Busy ? " · risponde ora" : "")}")</span>
+        </div>
+    </section>
+
+    <div class="grid cols-4">
+        <div class="card hover stat">
+            <div class="stat-icon"><Icon Name="chat" /></div>
+            <span class="stat-label">Messaggi ricevuti</span>
+            <span class="stat-value">@Fmt.Number(_stats.Received)</span>
+            <div class="stat-sub"><span>oggi <b>@Fmt.Number(_stats.ReceivedToday)</b></span><span>7 giorni <b>@Fmt.Number(_stats.ReceivedWeek)</b></span></div>
+        </div>
+        <div class="card hover stat">
+            <div class="stat-icon"><Icon Name="bolt" /></div>
+            <span class="stat-label">Risposte di Eren</span>
+            <span class="stat-value">@Fmt.Number(_stats.Answers)</span>
+            <div class="stat-sub"><span>oggi <b>@Fmt.Number(_stats.AnswersToday)</b></span><span>7 giorni <b>@Fmt.Number(_stats.AnswersWeek)</b></span></div>
+        </div>
+        <div class="card hover stat">
+            <div class="stat-icon"><Icon Name="bell" /></div>
+            <span class="stat-label">Promemoria impostati</span>
+            <span class="stat-value">@Fmt.Number(_stats.Reminders.Total)</span>
+            <div class="stat-sub"><span>in attesa <b>@_stats.Reminders.Pending</b></span><span>inviati <b>@_stats.Reminders.Sent</b></span></div>
+        </div>
+        <div class="card hover stat">
+            <div class="stat-icon"><Icon Name="users" /></div>
+            <span class="stat-label">Chat registrate</span>
+            <span class="stat-value">@Fmt.Number(_stats.Chats)</span>
+            <div class="stat-sub"><span>gruppi <b>@_stats.Groups</b></span><span>contatti <b>@_stats.Privates</b></span></div>
+        </div>
+    </div>
+
+    <div class="grid cols-2" style="margin-top:18px">
+        <div class="card span-2">
+            <div class="card-head">
+                <h2>Messaggi negli ultimi @StatsService.ChartDays giorni</h2>
+                <div class="legend"><span><i style="background:var(--accent)"></i>Ricevuti</span><span><i style="background:var(--accent-2)"></i>Risposte di Eren</span></div>
+            </div>
+            <BarChart Days="_stats.Days" />
+        </div>
+    </div>
+
+    <div class="grid cols-3" style="margin-top:18px">
+        <div class="card">
+            <div class="card-head"><h2>Chat più attive</h2><span class="badge">7 giorni</span></div>
+            @if (_stats.TopChats.Count == 0)
+            {
+                <div class="empty" style="padding:26px 0"><p>Ancora nessun messaggio questa settimana.</p></div>
+            }
+            else
+            {
+                var top = _stats.TopChats.Max(t => t.Messages);
+                @foreach (var item in _stats.TopChats)
+                {
+                    <div class="top-item">
+                        <Avatar ChatId="@item.Chat.ChatId" Name="@item.Chat.Name" Group="@(item.Chat.Kind == "group")" Size="38" />
+                        <div class="grow">
+                            <div class="name"><span>@(item.Chat.Name ?? Fmt.ShortId(item.Chat.ChatId))</span><span class="muted">@Fmt.Number(item.Messages)</span></div>
+                            <div class="meter"><i style="width:@(item.Messages * 100 / top)%"></i></div>
+                        </div>
+                    </div>
+                }
+            }
+        </div>
+
+        <div class="card">
+            <div class="card-head"><h2>Promemoria</h2><a class="small" href="reminders">Vedi tutti</a></div>
+            @{
+                var total = Math.Max(1, _stats.Reminders.Total);
+            }
+            @foreach (var (label, count, cls) in new[] { ("In attesa", _stats.Reminders.Pending, "accent"), ("Inviati", _stats.Reminders.Sent, "ok"), ("Saltati", _stats.Reminders.Failed, "bad"), ("Annullati", _stats.Reminders.Cancelled, "") })
+            {
+                <div style="margin-bottom:13px">
+                    <div class="row" style="justify-content:space-between;margin-bottom:6px"><span class="badge @cls">@label</span><b>@count</b></div>
+                    <div class="meter"><i style="width:@(count * 100 / total)%"></i></div>
+                </div>
+            }
+        </div>
+
+        <div class="card">
+            <div class="card-head"><h2>Dall'avvio</h2><span class="badge" title="Questi contatori vivono in memoria: si azzerano a ogni riavvio del backend">si azzera al riavvio</span></div>
+            <dl class="kv">
+                <dt>Risposte date</dt><dd>@Fmt.Number(_runtime.Answers)</dd>
+                <dt>Tempo medio</dt><dd>@(_runtime.Answers == 0 ? "–" : Fmt.Millis(_runtime.AverageMs))</dd>
+                <dt>Più lenta</dt><dd>@(_runtime.Answers == 0 ? "–" : Fmt.Millis(_runtime.MaxMs))</dd>
+                <dt>Strumenti usati</dt><dd>@_runtime.Tools.Values.Sum(t => t.Runs)@(_runtime.Tools.Values.Sum(t => t.Errors) is > 0 and var errors ? $" ({errors} con errore)" : "")</dd>
+                <dt>Secondi tentativi</dt><dd>@_runtime.SecondAttempts</dd>
+                <dt>Conferme false fermate</dt><dd>@_runtime.FalseConfirmations</dd>
+                <dt>Errori del modello</dt><dd>@_runtime.ModelErrors</dd>
+            </dl>
+            @if (_runtime.Tools.Count > 0)
+            {
+                <div class="row" style="margin-top:14px">
+                    @foreach (var (name, count) in _runtime.Tools.OrderByDescending(t => t.Value.Runs))
+                    {
+                        <span class="badge accent">@name × @count.Runs</span>
+                    }
+                </div>
+            }
+        </div>
+    </div>
+}
+
+@code {
+    private HomeStats? _stats;
+    private RuntimeSnapshot? _runtime;
+    private SystemSnapshot? _system;
+    private readonly CancellationTokenSource _stop = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadAsync();
+        _ = RefreshLoopAsync(); // da qui la pagina si aggiorna da sola ogni 6 secondi
+    }
+
+    private async Task LoadAsync()
+    {
+        _stats = await StatsService.GetAsync(_stop.Token);
+        _runtime = Runtime.Snapshot();
+        _system = await Status.GetAsync(_stop.Token);
+    }
+
+    private async Task RefreshLoopAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(6));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_stop.Token))
+            {
+                await LoadAsync();
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException)
+        {
+            // la pagina è stata chiusa
+        }
+    }
+
+    private static string Greeting(DateTimeOffset now) => RomeTime.ToRome(now).Hour switch { < 12 => "Buongiorno", < 18 => "Buon pomeriggio", _ => "Buonasera" };
+
+    private string Summary() =>
+        _stats!.ReceivedToday == 0 && _stats.AnswersToday == 0
+            ? $"Oggi non ci sono ancora messaggi. {Plural(_stats.Reminders.Pending, "promemoria in attesa", "promemoria in attesa")}."
+            : $"Oggi Eren ha ricevuto {Plural(_stats.ReceivedToday, "messaggio", "messaggi")} e ha risposto {Plural(_stats.AnswersToday, "volta", "volte")}. {Plural(_stats.Reminders.Pending, "promemoria in attesa", "promemoria in attesa")}.";
+
+    private static string Plural(int count, string one, string many) => $"{count} {(count == 1 ? one : many)}";
+
+    private string BridgeDot => !_system!.Bridge.Reachable ? "bad" : _system.Bridge.WhatsAppConnected ? "ok" : "warn";
+    private string BridgeText => !_system!.Bridge.Reachable ? "bridge spento" : _system.Bridge.WhatsAppConnected ? "connesso" : _system.Bridge.State;
+    private string LmDot => !_system!.Lm.ServerUp ? "bad" : _system.ModelLoaded ? "ok" : "warn";
+    private string LmText => !_system!.Lm.ServerUp ? "LM Studio spento" : _system.ModelLoaded ? $"Modello {_system.Model}" : "modello non caricato";
+
+    public void Dispose()
+    {
+        _stop.Cancel();
+        _stop.Dispose();
+    }
+}

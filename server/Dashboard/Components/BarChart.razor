@@ -1,0 +1,57 @@
+@* Il grafico dei messaggi per giorno: barre in SVG disegnate qui, senza librerie. Due barre per giorno: messaggi ricevuti e risposte di Eren. *@
+@using System.Globalization
+
+@{
+    const double width = 760, height = 230, left = 34, right = 8, top = 12, bottom = 30;
+    var plotW = width - left - right;
+    var plotH = height - top - bottom;
+    var max = Math.Max(4, NiceMax(Days.Count == 0 ? 0 : Days.Max(d => Math.Max(d.Received, d.Answers))));
+    var slot = Days.Count == 0 ? plotW : plotW / Days.Count;
+    var barW = Math.Min(16, slot * .32);
+}
+
+<svg class="chart" viewBox="0 0 @N(width) @N(height)" role="img" aria-label="Messaggi per giorno negli ultimi @Days.Count giorni">
+    @for (var i = 0; i <= 4; i++)
+    {
+        var y = top + plotH - plotH * i / 4;
+        <line class="grid-line" x1="@N(left)" x2="@N(width - right)" y1="@N(y)" y2="@N(y)" />
+        @Label(left - 8, y + 4, "end", ((int)(max * i / 4)).ToString())
+    }
+    @for (var i = 0; i < Days.Count; i++)
+    {
+        var day = Days[i];
+        var x = left + slot * i + slot / 2;
+        var hReceived = plotH * day.Received / max;
+        var hAnswers = plotH * day.Answers / max;
+        <g class="day">
+            <title>@day.Day.ToString("dddd d MMMM", RomeTime.Culture): @day.Received ricevuti, @day.Answers risposte</title>
+            <rect class="hit" x="@N(x - slot / 2)" y="@N(top)" width="@N(slot)" height="@N(plotH)" rx="6" />
+            <rect class="bar bar-received" x="@N(x - barW - 1)" y="@N(top + plotH - hReceived)" width="@N(barW)" height="@N(hReceived)" rx="3" />
+            <rect class="bar bar-answers" x="@N(x + 1)" y="@N(top + plotH - hAnswers)" width="@N(barW)" height="@N(hAnswers)" rx="3" />
+            @if (Days.Count <= 16 || i % 2 == 0)
+            {
+                @Label(x, height - 9, "middle", day.Day.ToString("d/M", RomeTime.Culture))
+            }
+        </g>
+    }
+</svg>
+
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<DayCount> Days { get; set; } = [];
+
+    private static string N(double v) => v.ToString("0.##", CultureInfo.InvariantCulture);
+
+    // <text> è un tag riservato di Razor: l'elemento SVG si scrive come markup (il contenuto passa per l'escape)
+    private static MarkupString Label(double x, double y, string anchor, string content) =>
+        new($"<text x=\"{N(x)}\" y=\"{N(y)}\" text-anchor=\"{anchor}\">{System.Net.WebUtility.HtmlEncode(content)}</text>");
+
+    // un massimo «tondo» per l'asse (4, 8, 12, 20, 40, 100...), così le righe cadono su numeri leggibili
+    private static int NiceMax(int value)
+    {
+        if (value <= 4) return 4;
+        var step = (int)Math.Pow(10, Math.Floor(Math.Log10(value)));
+        foreach (var multiple in new[] { 1, 2, 4, 5, 8, 10 })
+            if (multiple * step >= value) return multiple * step;
+        return value;
+    }
+}

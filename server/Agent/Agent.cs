@@ -11,7 +11,7 @@ public sealed record AgentResult(string Text, IReadOnlyList<ToolRun> ToolRuns);
 
 public sealed record ToolRun(string Name, bool IsError);
 
-public sealed class Agent(ILlm llm, IEnumerable<ITool> registeredTools, ILogger<Agent> logger)
+public sealed class Agent(ILlm llm, IEnumerable<ITool> registeredTools, ILogger<Agent> logger, RuntimeStats? stats = null)
 {
     public const int MaxRounds = 3;          // giri strumento -> modello
     public const int MaxCallsPerRound = 5;   // richieste di strumenti accettate in un giro
@@ -40,6 +40,7 @@ public sealed class Agent(ILlm llm, IEnumerable<ITool> registeredTools, ILogger<
 
         // CONFERMA FALSA: si riprova UNA volta, con tutti gli strumenti e il thinking acceso. Si riparte da ciò che è già successo (richieste e risultati compresi)
         logger.LogWarning("Conferma falsa: chat={ChatId} strumento={Tool}: secondo tentativo", context.Chat.ChatId, claimed);
+        stats?.RecordSecondAttempt();
         if (retrySystem is not null && conversation[0].Role == LlmRole.System)
             conversation[0] = retrySystem;
         conversation.Add(new LlmMessage(LlmRole.Assistant, text));
@@ -50,6 +51,7 @@ public sealed class Agent(ILlm llm, IEnumerable<ITool> registeredTools, ILogger<
         if (claimed is not null)
         {
             logger.LogWarning("Conferma falsa anche al secondo tentativo: chat={ChatId} strumento={Tool}", context.Chat.ChatId, claimed);
+            stats?.RecordFalseConfirmation();
             // in chat va solo una frase di cortesia: quella dello strumento (cosa non è riuscito e cosa fare), se ce l'ha, altrimenti quella della chat
             var giveUp = registeredTools.FirstOrDefault(t => t.Name == claimed)?.Claims.GiveUp;
             throw new LlmException("Il modello dichiara azioni che non ha eseguito", userMessage: giveUp);
@@ -80,6 +82,7 @@ public sealed class Agent(ILlm llm, IEnumerable<ITool> registeredTools, ILogger<
                     ? await RunToolAsync(tools, call, context, cancellation)
                     : ToolResult.Error($"troppi strumenti in un giro (massimo {MaxCallsPerRound})");
                 runs.Add(new ToolRun(call.Name, result.IsError));
+                stats?.RecordToolRun(call.Name, result.IsError);
                 conversation.Add(LlmMessage.ToolResult(call.Id, result.Text));
             }
         }

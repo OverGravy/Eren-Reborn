@@ -70,14 +70,44 @@ public interface ILlm
     Task<LlmReply> CompleteAsync(IReadOnlyList<LlmMessage> messages, bool thinking, CancellationToken cancellation = default, IReadOnlyList<LlmTool>? tools = null);
 }
 
-public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, ILogger<Llm> logger) : ILlm
+/// <summary>
+/// Il modello in uso ADESSO. Parte da LmStudio:Model (o da quello scelto dalla dashboard) e si può cambiare a caldo: Llm e LmStudio lo leggono da qui
+/// a ogni richiesta, quindi non c'è un nome di modello "fisso" copiato in giro.
+/// </summary>
+public sealed class ModelSelection(IOptions<LmStudioSettings> options)
+{
+    private volatile string _name = options.Value.Model;
+
+    public string Name => _name;
+
+    public void Set(string name) => _name = name;
+}
+
+public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, ILogger<Llm> logger, ModelSelection? selection = null) : ILlm
 {
 
     private readonly LmStudioSettings _settings = options.Value;
-    private readonly ChatClient _client = CreateClient(options.Value);
+    private readonly ModelSelection _selection = selection ?? new ModelSelection(options);
+    private readonly object _clientLock = new();
+    private ChatClient? _client;
+    private string _clientModel = "";
 
-    private static ChatClient CreateClient(LmStudioSettings settings) =>
-        new(settings.Model, new ApiKeyCredential("lm-studio"), new OpenAIClientOptions // LM Studio non controlla la chiave: ne serve una qualsiasi
+    // il client del pacchetto OpenAI è legato a un nome di modello: se il modello scelto cambia se ne crea uno nuovo
+    private ChatClient Client()
+    {
+        lock (_clientLock)
+        {
+            if (_client is null || _clientModel != _selection.Name)
+            {
+                _clientModel = _selection.Name;
+                _client = CreateClient(_settings, _clientModel);
+            }
+            return _client;
+        }
+    }
+
+    private static ChatClient CreateClient(LmStudioSettings settings, string model) =>
+        new(model, new ApiKeyCredential("lm-studio"), new OpenAIClientOptions // LM Studio non controlla la chiave: ne serve una qualsiasi
         {
             Endpoint = new Uri(settings.BaseUrl),
             RetryPolicy = new ClientRetryPolicy(0), // niente ritentativi automatici nascosti: i tentativi si decidono nel nostro codice
@@ -117,13 +147,13 @@ public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, I
             try
             {
                 // costruzione risposya 
-                completion = (await _client.CompleteChatAsync(chat, completionOptions, cancellation)).Value;
+                completion = (await Client().CompleteChatAsync(chat, completionOptions, cancellation)).Value;
 
                 // LM Studio risponde con il modello caricato anche se ne è stato chiesto un altro: si controlla chi ha risposto davvero
                 if (attempt == 1 && _settings.ManageLmStudio && !IsChosenModel(completion.Model))
                 {
                     logger.LogWarning("Ha risposto un modello diverso da quello scelto (scelto {Expected}, risposto {Answered}): lo sostituisco",
-                        _settings.Model, completion.Model);
+                        _selection.Name, completion.Model);
                     if (await lmStudio.EnsureReadyAsync(cancellation))
                         continue; // modello sostituito: si rifà la domanda
                 }
@@ -189,7 +219,7 @@ public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, I
     // Se la risposta non dice il modello non si può sapere: si accetta.
     private bool IsChosenModel(string? answered) =>
         string.IsNullOrEmpty(answered)
-        || string.Equals(BaseName(answered), BaseName(_settings.Model), StringComparison.OrdinalIgnoreCase);
+        || string.Equals(BaseName(answered), BaseName(_selection.Name), StringComparison.OrdinalIgnoreCase);
 
     private static string BaseName(string model) => model.Split('@')[0];
 
@@ -208,13 +238,20 @@ public sealed class Llm(IOptions<LmStudioSettings> options, LmStudio lmStudio, I
     };
 }
 
+/// <summary>Un modello scaricato in LM Studio (da "lms ls").</summary>
+public sealed record LmModel(string Key, string Name, long SizeBytes);
+
+/// <summary>Lo stato di LM Studio: il server risponde? quali modelli sono caricati (cioè pronti a rispondere)?</summary>
+public sealed record LmStatus(bool ServerUp, IReadOnlyList<string> Loaded);
+
 /// <summary>
 /// Prepara LM Studio con il comando lms: server acceso e modello giusto caricato (contesto, parallelo, GPU).
 /// Solo su 127.0.0.1, un'operazione alla volta (lock), nessuna shell: gli argomenti si passano uno per uno.
 /// </summary>
-public sealed class LmStudio(IOptions<LmStudioSettings> options, ILogger<LmStudio> logger)
+public sealed class LmStudio(IOptions<LmStudioSettings> options, ILogger<LmStudio> logger, ModelSelection? selection = null)
 {
     private readonly LmStudioSettings _settings = options.Value;
+    private readonly ModelSelection _selection = selection ?? new ModelSelection(options);
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     // il caricamento di un modello di 6Gb o più può dirare un pò . oltre un certo tempo lms si rompe
@@ -259,11 +296,11 @@ public sealed class LmStudio(IOptions<LmStudioSettings> options, ILogger<LmStudi
             await RunLmsAsync(["unload", "--all"], cancellation); // se non c'era nulla da scaricare può dare errore: non importa
             var load = await RunLmsAsync(
             [
-                "load", _settings.Model,
+                "load", _selection.Name,
                 "--gpu", _settings.Gpu,
                 "--context-length", _settings.ContextLength.ToString(),
                 "--parallel", _settings.Parallel.ToString(),
-                "--identifier", _settings.Model,
+                "--identifier", _selection.Name,
                 "--yes",
             ], cancellation);
             if (load.ExitCode != 0)
@@ -310,24 +347,99 @@ public sealed class LmStudio(IOptions<LmStudioSettings> options, ILogger<LmStudi
                 loadedNames.Add(identifier ?? modelKey ?? "?");
 
                 // è il modello scelto in LmStudio:Model (per identificatore o per nome del modello)?
-                if (identifier != _settings.Model && modelKey != _settings.Model)
+                if (identifier != _selection.Name && modelKey != _selection.Name)
                     continue;
 
                 if (model.TryGetProperty("contextLength", out var context) && context.GetInt32() == _settings.ContextLength
                     && model.TryGetProperty("parallel", out var parallel) && parallel.GetInt32() == _settings.Parallel)
                     return true;
 
-                logger.LogInformation("LM Studio: il modello scelto ({Model}) è caricato con contesto o parallelo diversi da quelli delle impostazioni: lo ricarico", _settings.Model);
+                logger.LogInformation("LM Studio: il modello scelto ({Model}) è caricato con contesto o parallelo diversi da quelli delle impostazioni: lo ricarico", _selection.Name);
                 return false;
             }
 
             logger.LogInformation("LM Studio: il modello caricato non è quello scelto (scelto {Expected}, caricati: {Loaded})",
-                _settings.Model, loadedNames.Count == 0 ? "nessuno" : string.Join(", ", loadedNames));
+                _selection.Name, loadedNames.Count == 0 ? "nessuno" : string.Join(", ", loadedNames));
             return false;
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException)
         {
             return false;
+        }
+    }
+
+    private static readonly HttpClient StatusHttp = new() { Timeout = TimeSpan.FromSeconds(2) };
+    private static readonly TimeSpan StatusCacheFor = TimeSpan.FromSeconds(10); // la dashboard chiede lo stato spesso: non si interroga LM Studio a ogni richiesta
+    private readonly object _statusLock = new();
+    private (DateTimeOffset At, LmStatus Status)? _statusCache;
+
+    /// <summary>
+    /// Il server di LM Studio risponde? Quali modelli sono caricati? Si chiede a GET /models (con il "Just in Time Model Loading" spento elenca
+    /// solo quelli caricati): una richiesta veloce, senza lanciare lms. Il risultato resta valido 10 secondi.
+    /// </summary>
+    public async Task<LmStatus> GetStatusAsync(CancellationToken cancellation = default)
+    {
+        lock (_statusLock)
+            if (_statusCache is { } cache && DateTimeOffset.UtcNow - cache.At < StatusCacheFor)
+                return cache.Status;
+
+        LmStatus status;
+        try
+        {
+            var uri = new Uri(_settings.BaseUrl.TrimEnd('/') + "/models");
+            if (!uri.IsLoopback)
+                throw new InvalidOperationException("LM Studio si interroga solo su 127.0.0.1");
+            using var response = await StatusHttp.GetAsync(uri, cancellation);
+            response.EnsureSuccessStatusCode();
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellation));
+            var loaded = document.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array
+                ? data.EnumerateArray().Select(model => model.TryGetProperty("id", out var id) ? id.GetString() : null).OfType<string>().ToList()
+                : [];
+            status = new LmStatus(ServerUp: true, loaded);
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        {
+            status = new LmStatus(ServerUp: false, []);
+        }
+
+        lock (_statusLock)
+            _statusCache = (DateTimeOffset.UtcNow, status);
+        return status;
+    }
+
+    /// <summary>Dimentica lo stato in cache (dopo aver cambiato modello si vuole vedere subito quello nuovo).</summary>
+    public void ForgetStatus()
+    {
+        lock (_statusLock)
+            _statusCache = null;
+    }
+
+    /// <summary>I modelli di linguaggio scaricati in LM Studio ("lms ls --json"; gli altri, come gli embedding, non servono per rispondere).</summary>
+    public async Task<IReadOnlyList<LmModel>> ListDownloadedAsync(CancellationToken cancellation = default)
+    {
+        var result = await RunLmsAsync(["ls", "--json"], cancellation);
+        if (result.ExitCode != 0)
+            throw new LlmException($"lms ls non è riuscito (codice {result.ExitCode}): {result.Error}");
+
+        // prima del JSON lms può scrivere righe di testo ("Starting local model service..."): si parte dalla prima parentesi quadra
+        var start = result.Output.IndexOf('[');
+        if (start < 0)
+            return [];
+        try
+        {
+            using var document = JsonDocument.Parse(result.Output[start..]);
+            return document.RootElement.EnumerateArray()
+                .Where(model => model.TryGetProperty("type", out var type) && type.GetString() == "llm" && model.TryGetProperty("modelKey", out _))
+                .Select(model => new LmModel(
+                    model.GetProperty("modelKey").GetString()!,
+                    model.TryGetProperty("displayName", out var name) ? name.GetString() ?? "" : "",
+                    model.TryGetProperty("sizeBytes", out var size) && size.TryGetInt64(out var bytes) ? bytes : 0))
+                .OrderBy(model => model.Key, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch (JsonException)
+        {
+            return [];
         }
     }
 

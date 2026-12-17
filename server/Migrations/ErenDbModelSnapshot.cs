@@ -153,14 +153,22 @@ namespace Eren.Server.Migrations
                     b.ToTable("senders", (string)null);
                 });
 
+            modelBuilder.Entity("Eren.Server.Setting", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Value")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("settings", (string)null);
+                });
+
             modelBuilder.Entity("Eren.Server.Message", b =>
                 {
-                    b.HasOne("Eren.Server.Chat", null)
-                        .WithMany()
-                        .HasForeignKey("ChatId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
                     b.HasOne("Eren.Server.Sender", null)
                         .WithMany()
                         .HasForeignKey("SenderId")

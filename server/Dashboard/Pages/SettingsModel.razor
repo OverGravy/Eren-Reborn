@@ -1,0 +1,146 @@
+@page "/settings/model"
+@implements IDisposable
+@inject ModelAdmin Models
+@inject SystemStatus Status
+@inject Toasts Toast
+@inject Microsoft.Extensions.Options.IOptions<LmStudioSettings> LmOptions
+
+<PageHeader Subtitle="Eren usa un solo modello per tutte le chat. Cambiarlo scarica quello attuale e carica il nuovo in LM Studio: ci vuole qualche decina di secondi." />
+
+<div class="grid cols-2" style="align-items:start">
+    <section class="card">
+        <div class="card-head"><h2>Modello in uso</h2>
+            @if (_snapshot is not null)
+            {
+                @if (!_snapshot.Lm.ServerUp)
+                {
+                    <span class="badge bad"><span class="dot bad"></span>LM Studio spento</span>
+                }
+                else if (_snapshot.ModelLoaded)
+                {
+                    <span class="badge ok"><span class="dot ok"></span>Caricato</span>
+                }
+                else
+                {
+                    <span class="badge warn"><span class="dot warn"></span>Non caricato</span>
+                }
+            }
+        </div>
+        <div class="mono" style="font-size:1.05rem;font-weight:650;overflow-wrap:anywhere">@Models.Current</div>
+        <dl class="kv" style="margin-top:18px">
+            <dt>Messaggi in coda</dt><dd>@(_snapshot?.Queue ?? 0)</dd>
+            <dt>Sta rispondendo adesso</dt><dd>@(_snapshot?.Busy == true ? "sì" : "no")</dd>
+            <dt>Contesto</dt><dd>@Fmt.Number(_lm.ContextLength) token</dd>
+            <dt>Richieste in parallelo</dt><dd>@_lm.Parallel</dd>
+            <dt>GPU</dt><dd>@_lm.Gpu</dd>
+        </dl>
+        <p class="muted small" style="margin-top:14px">Contesto, parallelo e GPU si cambiano in <code>appsettings.Local.json</code> (servono un riavvio).</p>
+    </section>
+
+    <section class="card">
+        <div class="card-head"><h2>Cambia modello</h2></div>
+        @if (_downloaded is null)
+        {
+            <div class="skeleton" style="height:120px"></div>
+        }
+        else if (_snapshot is { Lm.ServerUp: false })
+        {
+            <div class="notice warn">LM Studio non risponde: accendilo (o riavvia il backend, che lo avvia da solo) per vedere i modelli scaricati.</div>
+        }
+        else if (_downloaded.Count == 0)
+        {
+            <div class="notice">Non vedo modelli scaricati in LM Studio.</div>
+        }
+        else
+        {
+            <div class="stack">
+                <div class="field">
+                    <label for="m-pick">Modelli scaricati in LM Studio</label>
+                    <select id="m-pick" @bind="_pick">
+                        @foreach (var model in _downloaded)
+                        {
+                            <option value="@model.Key">@model.Name · @Gb(model.SizeBytes)@(model.Key == Models.Current ? " (in uso)" : "")</option>
+                        }
+                    </select>
+                </div>
+                @if (!Models.IsIdle)
+                {
+                    <div class="notice warn">Eren sta rispondendo o ha messaggi in coda: il cambio è possibile solo a coda vuota, per non interrompere nessuna risposta.</div>
+                }
+                <div class="row" style="justify-content:flex-end">
+                    <button class="btn primary" @onclick="() => _confirm = true" disabled="@(_pick == Models.Current || !Models.IsIdle || _pick == "")">Usa questo modello…</button>
+                </div>
+            </div>
+        }
+    </section>
+</div>
+
+<Modal Open="_confirm" Title="Cambiare il modello?" OnClose="() => { if (!_busy) _confirm = false; }">
+    <p class="muted">Eren userà <b class="mono">@_pick</b> al posto di <b class="mono">@Models.Current</b>. LM Studio scarica il modello attuale e carica quello nuovo: <b>per qualche decina di secondi Eren non risponde</b>. Se il caricamento non riesce, resta quello di prima.</p>
+    <div class="modal-actions">
+        <button class="btn" @onclick="() => _confirm = false" disabled="@_busy">Annulla</button>
+        <button class="btn primary" @onclick="ChangeAsync" disabled="@_busy">@if (_busy) { <span class="spinner"></span> }@(_busy ? "Carico il modello…" : "Cambia modello")</button>
+    </div>
+</Modal>
+
+@code {
+    private LmStudioSettings _lm = null!;
+    private SystemSnapshot? _snapshot;
+    private IReadOnlyList<LmModel>? _downloaded;
+    private string _pick = "";
+    private bool _confirm;
+    private bool _busy;
+    private readonly CancellationTokenSource _stop = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        _lm = LmOptions.Value;
+        _pick = Models.Current;
+        await LoadAsync();
+        _ = RefreshLoopAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        _snapshot = await Status.GetAsync(_stop.Token);
+        _downloaded = _snapshot.Lm.ServerUp ? await Models.ListDownloadedAsync(_stop.Token) : [];
+        if (_downloaded.Count > 0 && _downloaded.All(m => m.Key != _pick))
+            _pick = _downloaded.Any(m => m.Key == Models.Current) ? Models.Current : _downloaded[0].Key;
+    }
+
+    private async Task RefreshLoopAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_stop.Token))
+            {
+                if (_busy) continue;
+                _snapshot = await Status.GetAsync(_stop.Token);
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task ChangeAsync()
+    {
+        _busy = true;
+        var result = await Models.ChangeAsync(_pick); // non si annulla chiudendo la pagina: lasciarlo a metà sarebbe peggio
+        _busy = false;
+        _confirm = false;
+        Toast.Show(result);
+        _pick = Models.Current; // riuscito o no, la scelta torna sul modello che è davvero in uso
+        await LoadAsync();
+    }
+
+    private static string Gb(long bytes) => (bytes / 1_000_000_000.0).ToString("0.0", RomeTime.Culture) + " GB";
+
+    public void Dispose()
+    {
+        _stop.Cancel();
+        _stop.Dispose();
+    }
+}

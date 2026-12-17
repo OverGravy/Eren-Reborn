@@ -39,6 +39,16 @@ public sealed class Message
     public bool FromBot { get; set; }
 }
 
+/// <summary>
+/// Un'impostazione globale modificabile dalla dashboard (chiave e valore, entrambi testo). Se c'è, vince sul valore di appsettings.json:
+/// vedi SettingsStore. Per esempio i valori iniziali delle chat nuove, le istruzioni generali, il modello, il tema.
+/// </summary>
+public sealed class Setting
+{
+    public required string Key { get; set; }
+    public required string Value { get; set; }
+}
+
 /// <summary>Gli stati di un promemoria: un valore fuori da questi non entra nel database (c'è anche un vincolo nella tabella).</summary>
 public static class ReminderStatus
 {
@@ -69,6 +79,7 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
     public DbSet<Sender> Senders => Set<Sender>();
     public DbSet<Message> Messages => Set<Message>();
     public DbSet<Reminder> Reminders => Set<Reminder>();
+    public DbSet<Setting> Settings => Set<Setting>();
 
     // creazione delle entità
     protected override void OnModelCreating(ModelBuilder model)
@@ -99,6 +110,12 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
             reminder.HasOne<Chat>().WithMany().HasForeignKey(x => x.ChatId).OnDelete(DeleteBehavior.Cascade);
         });
 
+        model.Entity<Setting>(setting =>
+        {
+            setting.ToTable("settings");
+            setting.HasKey(x => x.Key);
+        });
+
         model.Entity<Sender>(sender =>
         {
             sender.ToTable("senders");
@@ -110,8 +127,9 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
             message.ToTable("messages");
             message.HasIndex(x => new { x.ChatId, x.MessageId }).IsUnique();  // lo stesso messaggio non si salva due volte
             message.HasIndex(x => new { x.ChatId, x.Timestamp });             // per leggere gli ultimi messaggi di una chat
-            // Restrict = togliere una chat o un mittente NON cancella i messaggi in automatico
-            message.HasOne<Chat>().WithMany().HasForeignKey(x => x.ChatId).OnDelete(DeleteBehavior.Restrict);
+            // Niente chiave esterna verso la chat: togliere una chat dalla dashboard può TENERE i suoi messaggi (se la riaggiungi, riappaiono).
+            // Cancellarli è una scelta esplicita di chi toglie la chat (ChatAdmin.RemoveAsync).
+            // Restrict verso il mittente: togliere un mittente NON cancella i messaggi in automatico
             message.HasOne<Sender>().WithMany().HasForeignKey(x => x.SenderId).OnDelete(DeleteBehavior.Restrict);
         });
     }
@@ -128,10 +146,11 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
 
 
     /// <summary>
-    /// All'avvio: crea le chat di Bot:SeedChats che non sono ancora in tabella, con i valori iniziali (finché non c'è la dashboard).
-    /// Una chat già presente non si tocca mai. Restituisce quante ne ha create.
+    /// All'avvio: se il database NON ha ancora nessuna chat (primo avvio), crea quelle di Bot:SeedChats con i valori iniziali (quelli della dashboard,
+    /// se ci sono, altrimenti quelli di appsettings). Se c'è già almeno una chat non fa niente: da lì in poi le chat si gestiscono dalla dashboard,
+    /// e una chat rimossa lì non deve rinascere al riavvio solo perché è ancora scritta nel file. Restituisce quante ne ha create.
     /// </summary>
-    public static async Task<int> SeedChatsAsync(IDbContextFactory<ErenDb> factory, BotSettings bot)
+    public static async Task<int> SeedChatsAsync(IDbContextFactory<ErenDb> factory, BotSettings bot, SettingsStore? settings = null)
     {
 
         if (bot.SeedChats.Length == 0)
@@ -139,21 +158,17 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
             return 0;
         }
 
-        // dove sta il file dei prompt
-        var promptFile = Path.GetFullPath(bot.InitialPromptFile, ProjectPaths.Root);
-
-        // legge il file e lo infila dentro prompt
-        var prompt = (await File.ReadAllTextAsync(promptFile)).Trim();
-
         await using var db = await factory.CreateDbContextAsync();
+        if (await db.Chats.AnyAsync())
+            return 0; // il database ha già delle chat: l'elenco del file non serve più (e non deve far rinascere quelle rimosse dalla dashboard)
+
+        // i valori iniziali: dalla dashboard (tabella settings) se ci sono, altrimenti da appsettings (e dal file del prompt)
+        var initial = (settings ?? new SettingsStore(factory)).Initial(bot);
         var created = 0;
 
         // per ogni chat ci sparo i prompts
         foreach (var chatId in bot.SeedChats.Distinct())
         {
-            if (await db.Chats.AnyAsync(chat => chat.ChatId == chatId))
-                continue; // già registrata: le sue impostazioni non cambiano
-
             var kind = ChatIds.Kind(chatId)!; // già validato all'avvio (BotSettings)
 
             db.Chats.Add(new Chat
@@ -161,10 +176,10 @@ public sealed class ErenDb(DbContextOptions<ErenDb> options) : DbContext(options
                 ChatId = chatId,
                 Kind = kind,
                 ReplyMode = kind == "group" ? "name" : "always", // gruppi: solo se chiamato; privati: sempre
-                BotName = bot.InitialBotName,
-                SystemPrompt = prompt,
-                ErrorReply = bot.InitialErrorReply,
-                ReminderLeadMinutes = bot.InitialReminderLeadMinutes,
+                BotName = initial.BotName,
+                SystemPrompt = initial.Prompt,
+                ErrorReply = initial.ErrorReply,
+                ReminderLeadMinutes = initial.ReminderLeadMinutes,
             });
             created++;
         }

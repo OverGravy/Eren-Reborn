@@ -74,8 +74,8 @@ public class RemindersDbTests : IAsyncLifetime
         await ErenDb.SeedChatsAsync(_dbFactory, new BotSettings { SeedChats = [Group, OtherGroup], InitialReminderLeadMinutes = 90 });
 
         await using var db = await _dbFactory.CreateDbContextAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(30, (await db.Chats.SingleAsync(c => c.ChatId == Group, TestContext.Current.CancellationToken)).ReminderLeadMinutes);       // la vecchia resta com'era
-        Assert.Equal(90, (await db.Chats.SingleAsync(c => c.ChatId == OtherGroup, TestContext.Current.CancellationToken)).ReminderLeadMinutes);  // la nuova ha il valore nuovo
+        Assert.Equal(30, (await db.Chats.SingleAsync(TestContext.Current.CancellationToken)).ReminderLeadMinutes); // la vecchia resta com'era
+        Assert.Equal([Group], await db.Chats.Select(c => c.ChatId).ToListAsync(TestContext.Current.CancellationToken)); // e dal file non arriva niente: il database aveva già una chat
     }
 
     [Theory]

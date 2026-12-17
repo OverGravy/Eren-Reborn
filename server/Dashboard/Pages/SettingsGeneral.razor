@@ -1,0 +1,80 @@
+@page "/settings/general"
+@using Microsoft.Extensions.Options
+@inject SettingsAdmin Admin
+@inject Toasts Toast
+@inject IConfiguration Config
+@inject IOptions<BridgeSettings> BridgeOptions
+@inject IOptions<LmStudioSettings> LmOptions
+@inject IOptions<DatabaseSettings> DatabaseOptions
+@inject IOptions<BotSettings> BotOptions
+
+<PageHeader Subtitle="I valori con cui nascono le chat nuove e, in sola lettura, i collegamenti e i limiti con cui sta girando il backend." />
+
+<div class="grid cols-2" style="align-items:start">
+    <section class="card">
+        <div class="card-head"><h2>Chat nuove</h2><span class="badge">valori iniziali</span></div>
+        <div class="notice" style="margin-bottom:16px">Sono i valori che si copiano in una chat quando la aggiungi. Cambiarli <b>non modifica le chat già registrate</b>: quelle si cambiano una per una dalla pagina Chat.</div>
+        <div class="stack">
+            <div class="field"><label for="g-bot">Nome del bot</label><input id="g-bot" type="text" maxlength="@ChatAdmin.MaxBotName" @bind="_botName" /></div>
+            <div class="field"><label for="g-lead">Anticipo dei promemoria (minuti)</label><input id="g-lead" type="number" min="0" max="@ChatAdmin.MaxLeadMinutes" @bind="_lead" /><span class="hint">0 = l'avviso arriva all'ora dell'evento.</span></div>
+            <div class="field"><label for="g-error">Frase quando il modello non risponde</label><textarea id="g-error" style="min-height:70px" @bind="_errorReply"></textarea></div>
+            <div class="field"><label for="g-prompt">Prompt iniziale</label><textarea id="g-prompt" class="code" style="min-height:200px" @bind="_prompt" @bind:event="oninput"></textarea><span class="hint">@_prompt.Length / @ChatAdmin.MaxPrompt caratteri</span></div>
+            @if (_error is not null)
+            {
+                <div class="notice bad">@_error</div>
+            }
+            <div class="row" style="justify-content:flex-end">
+                <button class="btn primary" @onclick="SaveAsync" disabled="@_busy">@(_busy ? "Salvo…" : "Salva")</button>
+            </div>
+        </div>
+    </section>
+
+    <section class="card">
+        <div class="card-head"><h2>Collegamenti e limiti</h2><span class="badge">sola lettura</span></div>
+        <dl class="kv">
+            <dt>Dashboard e backend</dt><dd>127.0.0.1:@(Config.GetValue<int?>("Server:Port") ?? 8001)</dd>
+            <dt>Bridge WhatsApp</dt><dd>@_bridge.Url</dd>
+            <dt>Attesa massima del bridge</dt><dd>@_bridge.TimeoutSeconds s</dd>
+            <dt>LM Studio</dt><dd>@_lm.BaseUrl</dd>
+            <dt>Gestione di LM Studio</dt><dd>@(_lm.ManageLmStudio ? "automatica (lms)" : "a mano")</dd>
+            <dt>Contesto del modello</dt><dd>@Fmt.Number(_lm.ContextLength) token</dd>
+            <dt>Richieste in parallelo</dt><dd>@_lm.Parallel</dd>
+            <dt>GPU</dt><dd>@_lm.Gpu</dd>
+            <dt>Attesa massima del modello</dt><dd>@_lm.TimeoutSeconds s</dd>
+            <dt>Coda dei messaggi</dt><dd>fino a @_bot.QueueLimit in attesa</dd>
+            <dt>Chat dell'admin</dt><dd>@(_bot.AdminChatId is null ? "non impostata" : "impostata")</dd>
+            <dt>Database</dt><dd>@_database.Path</dd>
+            <dt>Fuso orario</dt><dd>Europe/Rome</dd>
+        </dl>
+    </section>
+</div>
+
+@code {
+    private BridgeSettings _bridge = null!;
+    private LmStudioSettings _lm = null!;
+    private DatabaseSettings _database = null!;
+    private BotSettings _bot = null!;
+    private string _botName = "";
+    private string _errorReply = "";
+    private string _prompt = "";
+    private int _lead;
+    private string? _error;
+    private bool _busy;
+
+    protected override void OnInitialized()
+    {
+        (_bridge, _lm, _database, _bot) = (BridgeOptions.Value, LmOptions.Value, DatabaseOptions.Value, BotOptions.Value);
+        var initial = Admin.Initial();
+        (_botName, _errorReply, _prompt, _lead) = (initial.BotName, initial.ErrorReply, initial.Prompt, initial.ReminderLeadMinutes);
+    }
+
+    private async Task SaveAsync()
+    {
+        _busy = true;
+        var result = await Admin.SaveInitialAsync(new InitialValues(_botName, _errorReply, _prompt, _lead));
+        _busy = false;
+        _error = result.Ok ? null : result.Message;
+        if (result.Ok)
+            Toast.Show(result);
+    }
+}

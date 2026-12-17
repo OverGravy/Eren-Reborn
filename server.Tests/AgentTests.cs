@@ -295,6 +295,31 @@ public class AgentTests
     }
 
     [Fact]
+    public async Task Il_secondo_tentativo_e_la_conferma_falsa_si_contano_per_la_dashboard()
+    {
+        var stats = new RuntimeStats();
+        _llm.Enqueue(FakeLlm.Says("Ho sommato i numeri, fa 42."), FakeLlm.Says("Non posso farlo con gli strumenti che ho."));
+        await new Agent(_llm, [_add], _log, stats).RunAsync(Question, Context, TestContext.Current.CancellationToken);
+        Assert.Equal((1, 0), (stats.Snapshot().SecondAttempts, stats.Snapshot().FalseConfirmations)); // il secondo tentativo ha corretto: nessuna conferma falsa «finale»
+
+        _llm.Enqueue(FakeLlm.Says("Ho sommato i numeri, fa 42."), FakeLlm.Says("Ho sommato i numeri, fa 42, giuro."));
+        await Assert.ThrowsAnyAsync<Exception>(() => new Agent(_llm, [_add], _log, stats).RunAsync(Question, Context, TestContext.Current.CancellationToken));
+        Assert.Equal((2, 1), (stats.Snapshot().SecondAttempts, stats.Snapshot().FalseConfirmations)); // anche il secondo tentativo mente: ci si arrende
+    }
+
+    [Fact]
+    public async Task Gli_strumenti_eseguiti_e_quelli_che_falliscono_si_contano_per_nome()
+    {
+        var stats = new RuntimeStats();
+        _llm.Enqueue(FakeLlm.AsksFor(("c1", "add_numbers", """{"a":1,"b":2}"""), ("c2", "broken", "{}")), FakeLlm.Says("Fatto, ecco."));
+
+        await new Agent(_llm, [_add, new BrokenTool()], _log, stats).RunAsync(Question, Context, TestContext.Current.CancellationToken);
+
+        Assert.Equal(new ToolCount(1, 0), stats.Snapshot().Tools["add_numbers"]);
+        Assert.Equal(new ToolCount(1, 1), stats.Snapshot().Tools["broken"]); // lo strumento rotto è registrato come errore
+    }
+
+    [Fact]
     public async Task Il_secondo_tentativo_offre_tutti_gli_strumenti_anche_quelli_non_scelti()
     {
         var broken = new BrokenTool();

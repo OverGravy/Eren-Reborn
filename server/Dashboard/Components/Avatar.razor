@@ -1,0 +1,17 @@
+@* La foto di una chat. Sotto la foto c'è sempre il cerchio colorato con le iniziali: se la foto non c'è (privacy, nessuna foto, bridge spento) l'immagine si toglie e restano quelle. *@
+
+<span class="avatar @(Group ? "group" : "")" style="width:@(Size)px;height:@(Size)px;font-size:@(Size * 38 / 100)px;background:@Fmt.Hue(ChatId)" title="@Name">
+    @Fmt.Initials(Name)
+    @if (Photo)
+    {
+        <img src="/avatar?chat_id=@Uri.EscapeDataString(ChatId)" alt="" loading="lazy" onerror="this.remove()" />
+    }
+</span>
+
+@code {
+    [Parameter, EditorRequired] public string ChatId { get; set; } = "";
+    [Parameter] public string? Name { get; set; }
+    [Parameter] public bool Group { get; set; }
+    [Parameter] public int Size { get; set; } = 42;
+    [Parameter] public bool Photo { get; set; } = true;
+}

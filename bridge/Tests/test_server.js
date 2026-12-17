@@ -84,6 +84,10 @@ await check("GET /health dice anche lo stato della sessione", { path: "/health",
 await check("POST /health non consentito", { method: "POST", path: "/health", status: 405 });
 await check("GET /send non consentito", { path: "/send", status: 405 });
 await check("Percorso inesistente", { path: "/boh", status: 404 });
+await check("/chat-info senza chat_id", { path: "/chat-info", status: 400 });
+await check("/chat-info con chat_id non supportato", { path: "/chat-info?chat_id=status@broadcast", status: 400 });
+await check("POST /chat-info non consentito", { method: "POST", path: "/chat-info?chat_id=" + GROUP, status: 405 });
+await check("/chat-info valido ma WhatsApp non connesso", { path: "/chat-info?chat_id=" + GROUP, status: 503 });
 await check("/send con JSON rotto", { method: "POST", path: "/send", rawBody: "{non json", status: 400 });
 await check("/send senza chat_id", { method: "POST", path: "/send", body: { text: "ciao" }, status: 400 });
 await check("/send con chat_id non supportato", { method: "POST", path: "/send", body: { chat_id: "status@broadcast", text: "ciao" }, status: 400 });
@@ -100,14 +104,29 @@ const FAKE_BASE = `http://127.0.0.1:${FAKE_PORT}`;
 let sendCalls = []; // cosa ha chiesto il bridge al "socket" finto
 let nextId = 1;
 let sendShouldFail = false;
+let pictureUrlToGive = "https://pps.whatsapp.net/v/foto-finta.jpg"; // cosa risponde il "socket" a profilePictureUrl (null = nessuna foto, "errore" = lancia)
+let groupNameToGive = "Gruppo di prova";
 const fakeSock = {
+    async groupMetadata(chatId) {
+        if (groupNameToGive === null) throw new Error("gruppo finto non trovato");
+        return { id: chatId, subject: groupNameToGive };
+    },
+    async profilePictureUrl(chatId, type) {
+        if (pictureUrlToGive === "errore") throw new Error("item-not-found");
+        sendCalls.push({ pictureFor: chatId, type });
+        return pictureUrlToGive;
+    },
     async sendMessage(chatId, content, options) {
         if (sendShouldFail) throw new Error("invio finto fallito");
         sendCalls.push({ chatId, text: content.text, options });
         return { key: { remoteJid: chatId, id: `SENT${nextId++}`, fromMe: true }, message: { conversation: content.text } };
     },
 };
-const fakeServer = startServer({ whatsapp: { getSock: () => fakeSock, isConnected: () => true, getState: () => "open" }, port: FAKE_PORT });
+const fakeServer = startServer({
+    whatsapp: { getSock: () => fakeSock, isConnected: () => true, getState: () => "open" },
+    port: FAKE_PORT,
+    fetchPicture: async (url) => Buffer.from(`JPEG-FINTO:${url}`), // i test non scaricano niente da internet
+});
 await new Promise((resolve) => fakeServer.once("listening", resolve));
 
 // manda una richiesta al server finto e restituisce {status, data}
@@ -170,6 +189,38 @@ sendShouldFail = false;
 for (let i = 0; i < 1100; i++) rememberMessage({ key: { remoteJid: GROUP, id: `BULK${i}` } });
 verify("la cache dimentica i messaggi più vecchi", findMessage(GROUP, "BULK0") === null && findMessage(GROUP, "BULK1099") !== null);
 verify("la cache ignora messaggi senza chiave", (() => { rememberMessage({}); rememberMessage(undefined); rememberMessage({ key: { id: "X" } }); return true; })());
+
+// ---------- /chat-info: nome del gruppo e foto profilo ----------
+const { isAllowedPictureUrl } = await import("../server.js");
+
+sendCalls = [];
+r = await call("/chat-info?chat_id=" + GROUP, undefined, "GET");
+verify("/chat-info di un gruppo: nome e foto (in base64)", r.status === 200 && r.data.ok === true && r.data.name === "Gruppo di prova"
+    && Buffer.from(r.data.picture, "base64").toString() === "JPEG-FINTO:https://pps.whatsapp.net/v/foto-finta.jpg", JSON.stringify(r));
+verify("la foto si chiede in anteprima (piccola)", sendCalls.length === 1 && sendCalls[0].type === "preview" && sendCalls[0].pictureFor === GROUP, JSON.stringify(sendCalls));
+
+const PRIVATE = "393331234567@s.whatsapp.net";
+r = await call("/chat-info?chat_id=" + PRIVATE, undefined, "GET");
+verify("/chat-info di un contatto privato: nessun nome (non lo conosce il bridge), foto sì", r.status === 200 && r.data.name === null && r.data.picture !== null, JSON.stringify(r));
+
+pictureUrlToGive = "errore";
+r = await call("/chat-info?chat_id=" + GROUP, undefined, "GET");
+verify("foto non disponibile (privacy o nessuna foto): 200 con picture null, il nome resta", r.status === 200 && r.data.picture === null && r.data.name === "Gruppo di prova", JSON.stringify(r));
+
+pictureUrlToGive = null;
+r = await call("/chat-info?chat_id=" + GROUP, undefined, "GET");
+verify("nessuna foto (indirizzo vuoto): picture null", r.status === 200 && r.data.picture === null, JSON.stringify(r));
+pictureUrlToGive = "https://pps.whatsapp.net/v/foto-finta.jpg";
+
+groupNameToGive = null; // groupMetadata lancia
+r = await call("/chat-info?chat_id=" + GROUP, undefined, "GET");
+verify("nome del gruppo non disponibile: 200 con name null, la foto c'è", r.status === 200 && r.data.name === null && r.data.picture !== null, JSON.stringify(r));
+groupNameToGive = "Gruppo di prova";
+
+verify("la foto si scarica solo da host https di WhatsApp",
+    isAllowedPictureUrl("https://pps.whatsapp.net/v/t61/x.jpg") && isAllowedPictureUrl("https://media.whatsapp.com/x") && isAllowedPictureUrl("https://scontent.fbcdn.net/x")
+    && !isAllowedPictureUrl("http://pps.whatsapp.net/x") && !isAllowedPictureUrl("https://evil.example.com/x") && !isAllowedPictureUrl("https://whatsapp.net.evil.com/x")
+    && !isAllowedPictureUrl("https://127.0.0.1/x") && !isAllowedPictureUrl("non un indirizzo") && !isAllowedPictureUrl(undefined));
 
 fakeServer.close();
 server.close();

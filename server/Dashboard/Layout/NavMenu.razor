@@ -1,0 +1,154 @@
+@implements IDisposable
+@inject NavigationManager Nav
+@inject SystemStatus Status
+@inject SettingsStore Settings
+@inject IJSRuntime JS
+
+<div class="brand">
+    <span class="brand-mark">E</span>
+    <span class="brand-text"><b>Eren</b><span>Dashboard</span></span>
+</div>
+
+<nav class="nav" aria-label="Sezioni">
+    <NavLink class="nav-item" href="@Sections.Home.Path" Match="NavLinkMatch.All" ActiveClass="active" title="@Sections.Home.Title"><Icon Name="@Sections.Home.Icon" /><span class="nav-label">@Sections.Home.Title</span></NavLink>
+    <NavLink class="nav-item" href="@Sections.Chats.Path" ActiveClass="active" title="@Sections.Chats.Title"><Icon Name="@Sections.Chats.Icon" /><span class="nav-label">@Sections.Chats.Title</span></NavLink>
+    <NavLink class="nav-item" href="@Sections.Reminders.Path" ActiveClass="active" title="@Sections.Reminders.Title"><Icon Name="@Sections.Reminders.Icon" /><span class="nav-label">@Sections.Reminders.Title</span></NavLink>
+
+    @foreach (var group in Sections.Groups)
+    {
+        var open = _open.Contains(group.Key) && !Collapsed;
+        <div class="nav-group @(open ? "open" : "")">
+            <button class="nav-group-head @(Sections.GroupOf(CurrentPath)?.Key == group.Key ? "has-active" : "")" @onclick="() => ToggleGroup(group)" title="@group.Title" aria-expanded="@open.ToString().ToLowerInvariant()">
+                <Icon Name="@group.Icon" />
+                <span class="nav-label">@group.Title</span>
+                <span class="nav-chevron"><Icon Name="chevron" Size="16" /></span>
+            </button>
+            <div class="nav-sub">
+                <div>
+                    @foreach (var item in group.Items)
+                    {
+                        <NavLink class="nav-item" href="@item.Path" ActiveClass="active"><Icon Name="@item.Icon" Size="17" /><span class="nav-label">@item.Title</span></NavLink>
+                    }
+                </div>
+            </div>
+        </div>
+    }
+
+    <NavLink class="nav-item" href="@Sections.About.Path" ActiveClass="active" title="@Sections.About.Title"><Icon Name="@Sections.About.Icon" /><span class="nav-label">@Sections.About.Title</span></NavLink>
+</nav>
+
+<div class="sidebar-foot">
+    <div class="status-pill" title="@WhatsAppTitle">
+        <span class="dot @WhatsAppDot"></span><span class="status-text"><b>WhatsApp</b> @WhatsAppText</span>
+    </div>
+    <div class="status-pill" title="@LmTitle">
+        <span class="dot @LmDot"></span><span class="status-text"><b>LM Studio</b> @LmText</span>
+    </div>
+    <div class="foot-actions">
+        <button class="btn sm" @onclick="CycleThemeAsync" title="Tema: @ThemeName" aria-label="Cambia tema"><Icon Name="@ThemeIcon" Size="18" /></button>
+        <button class="btn sm" @onclick="OnToggleCollapsed" title="@(Collapsed ? "Espandi il menu" : "Comprimi il menu")" aria-label="Comprimi o espandi il menu"><Icon Name="sidebar" Size="18" /></button>
+    </div>
+</div>
+
+@code {
+    [Parameter] public bool Collapsed { get; set; }
+    [Parameter] public EventCallback OnToggleCollapsed { get; set; }
+
+    private readonly HashSet<string> _open = [];
+    private SystemSnapshot? _snapshot;
+    private CancellationTokenSource? _stop;
+
+    private string CurrentPath => Nav.ToBaseRelativePath(Nav.Uri).Split('?', '#')[0].Trim('/');
+
+    protected override void OnInitialized()
+    {
+        OpenCurrentGroup();
+        Nav.LocationChanged += OnLocationChanged;
+        Settings.Changed += OnSettingChanged; // il tema cambiato dalla pagina Aspetto si vede subito anche qui
+    }
+
+    private void OnSettingChanged(string key) => _ = InvokeAsync(StateHasChanged);
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+            return;
+        // lo stato di WhatsApp e LM Studio si aggiorna ogni 10 secondi finché la pagina è aperta
+        _stop = new CancellationTokenSource();
+        _ = PollAsync(_stop.Token);
+        await Task.CompletedTask;
+    }
+
+    private async Task PollAsync(CancellationToken stop)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        do
+        {
+            try
+            {
+                _snapshot = await Status.GetAsync(stop);
+                await InvokeAsync(StateHasChanged);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+        }
+        while (await WaitNextAsync(timer, stop));
+    }
+
+    private static async Task<bool> WaitNextAsync(PeriodicTimer timer, CancellationToken stop)
+    {
+        try { return await timer.WaitForNextTickAsync(stop); }
+        catch (OperationCanceledException) { return false; }
+    }
+
+    private void OpenCurrentGroup()
+    {
+        if (Sections.GroupOf(CurrentPath) is { } group)
+            _open.Add(group.Key);
+    }
+
+    private void OnLocationChanged(object? sender, Microsoft.AspNetCore.Components.Routing.LocationChangedEventArgs e)
+    {
+        OpenCurrentGroup();
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private void ToggleGroup(SectionGroup group)
+    {
+        if (Collapsed)
+        {
+            Nav.NavigateTo(group.Items[0].Path); // con la barra compressa si vedono solo le icone: la voce porta alla prima pagina del gruppo
+            return;
+        }
+        if (!_open.Remove(group.Key))
+            _open.Add(group.Key);
+    }
+
+    // ---- tema ----
+    private string ThemeName => Look.Theme(Settings.Get(SettingKeys.Theme)) switch { "light" => "chiaro", "dark" => "scuro", _ => "automatico" };
+    private string ThemeIcon => Look.Theme(Settings.Get(SettingKeys.Theme)) switch { "light" => "sun", "dark" => "moon", _ => "monitor" };
+
+    private async Task CycleThemeAsync()
+    {
+        var current = Look.Theme(Settings.Get(SettingKeys.Theme));
+        var next = Look.Themes[(Array.IndexOf(Look.Themes, current) + 1) % Look.Themes.Length]; // auto -> chiaro -> scuro -> auto
+        await Settings.SetAsync(SettingKeys.Theme, next);
+        await JS.InvokeVoidAsync("eren.setLook", next, Look.Palette(Settings.Get(SettingKeys.Palette)));
+    }
+
+    // ---- stato ----
+    private string WhatsAppDot => _snapshot is null ? "" : !_snapshot.Bridge.Reachable ? "bad" : _snapshot.Bridge.WhatsAppConnected ? "ok" : "warn";
+    private string WhatsAppText => _snapshot is null ? "…" : !_snapshot.Bridge.Reachable ? "bridge spento" : _snapshot.Bridge.WhatsAppConnected ? "connesso" : _snapshot.Bridge.State;
+    private string WhatsAppTitle => _snapshot is null ? "Controllo…" : !_snapshot.Bridge.Reachable ? "Il bridge non risponde: avvialo con npm start" : $"Bridge raggiungibile, sessione WhatsApp: {_snapshot.Bridge.State}";
+    private string LmDot => _snapshot is null ? "" : !_snapshot.Lm.ServerUp ? "bad" : _snapshot.ModelLoaded ? "ok" : "warn";
+    private string LmText => _snapshot is null ? "…" : !_snapshot.Lm.ServerUp ? "spento" : _snapshot.ModelLoaded ? "pronto" : "modello non caricato";
+    private string LmTitle => _snapshot is null ? "Controllo…" : !_snapshot.Lm.ServerUp ? "LM Studio non risponde" : _snapshot.ModelLoaded ? $"Modello caricato: {_snapshot.Model}" : $"Il modello scelto ({_snapshot.Model}) non è caricato";
+
+    public void Dispose()
+    {
+        Nav.LocationChanged -= OnLocationChanged;
+        Settings.Changed -= OnSettingChanged;
+        _stop?.Cancel();
+        _stop?.Dispose();
+    }
+}

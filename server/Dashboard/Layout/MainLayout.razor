@@ -1,0 +1,63 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@inject IJSRuntime JS
+@inject NavigationManager Nav
+
+<div class="app" data-collapsed="@(_collapsed ? "true" : "false")" data-mobile-open="@(_mobileOpen ? "true" : "false")">
+    <aside class="sidebar" aria-label="Menu principale">
+        <NavMenu Collapsed="_collapsed" OnToggleCollapsed="ToggleCollapsedAsync" />
+    </aside>
+    @if (_mobileOpen)
+    {
+        <div style="position:fixed;inset:0;z-index:65" @onclick="CloseMobile"></div>
+    }
+    <div class="main">
+        <header class="topbar">
+            <button class="btn icon ghost menu-toggle" @onclick="ToggleMobile" aria-label="Apri il menu"><Icon Name="menu" /></button>
+            <div>
+                @if (Sections.GroupOf(Path) is { } group)
+                {
+                    <div class="crumb">@group.Title</div>
+                }
+                <h1>@Sections.TitleOf(Path)</h1>
+            </div>
+        </header>
+        <main class="content">@Body</main>
+    </div>
+    <ToastHost />
+</div>
+
+@code {
+    private bool _collapsed;
+    private bool _mobileOpen;
+
+    private string Path => Nav.ToBaseRelativePath(Nav.Uri);
+
+    protected override void OnInitialized() => Nav.LocationChanged += OnLocationChanged;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _collapsed = await JS.InvokeAsync<bool>("eren.getSidebarCollapsed"); // la barra chiusa si ricorda tra una visita e l'altra
+            StateHasChanged();
+        }
+    }
+
+    private async Task ToggleCollapsedAsync()
+    {
+        _collapsed = !_collapsed;
+        await JS.InvokeVoidAsync("eren.setSidebarCollapsed", _collapsed);
+    }
+
+    private void ToggleMobile() => _mobileOpen = !_mobileOpen;
+    private void CloseMobile() => _mobileOpen = false;
+
+    private void OnLocationChanged(object? sender, Microsoft.AspNetCore.Components.Routing.LocationChangedEventArgs e)
+    {
+        _mobileOpen = false;
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    public void Dispose() => Nav.LocationChanged -= OnLocationChanged;
+}

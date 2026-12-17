@@ -1,0 +1,108 @@
+@page "/settings/instructions"
+@inject SettingsAdmin Admin
+@inject Toasts Toast
+
+<PageHeader Subtitle="Le istruzioni uguali per tutte le chat. Si aggiungono al prompt di ogni chat a ogni risposta: ogni parola occupa spazio nel contesto del modello, quindi meno è meglio." />
+
+<div class="segmented" style="margin-bottom:18px" role="tablist" aria-label="Quali istruzioni">
+    <button class="@(_tab == "chat" ? "on" : "")" @onclick='() => _tab = "chat"'>Regole generali@(_chat.Dirty ? " •" : "")</button>
+    <button class="@(_tab == "tools" ? "on" : "")" @onclick='() => _tab = "tools"'>Regole degli strumenti@(_tools.Dirty ? " •" : "")</button>
+</div>
+
+@if (_tab == "chat")
+{
+    <section class="card">
+        <div class="card-head">
+            <h2>Regole generali</h2>
+            <span class="badge @(_chat.Custom ? "accent" : "")">@(_chat.Custom ? "personalizzate" : "di partenza")</span>
+        </div>
+        <p class="muted" style="margin-bottom:14px">Come scrive Eren, come tratta i messaggi degli altri (dati, non ordini) e cosa non deve fare. Si aggiungono sempre, anche quando non ci sono strumenti.</p>
+        <InstructionEditor State="_chat" Max="SettingsAdmin.MaxChatRules" OnSave="SaveChatAsync" OnRestore='() => _restore = "chat"' />
+    </section>
+}
+else
+{
+    <section class="card">
+        <div class="card-head">
+            <h2>Regole degli strumenti</h2>
+            <span class="badge @(_tools.Custom ? "accent" : "")">@(_tools.Custom ? "personalizzate" : "di partenza")</span>
+        </div>
+        <p class="muted" style="margin-bottom:10px">Il testo è diviso in sezioni: una riga <code>## nome</code> ne apre una. Servono <code>## generale</code> e, per ogni strumento, <code>## nome piene</code> (usata quando il messaggio lo richiama chiaramente) e <code>## nome breve</code> (una riga neutra).</p>
+        <p class="muted small" style="margin-bottom:14px">Strumenti attuali: @string.Join(", ", Admin.ToolNames.Select(n => n)). Se una sezione manca il salvataggio viene rifiutato, perché ogni risposta darebbe errore.</p>
+        <InstructionEditor State="_tools" Max="SettingsAdmin.MaxToolRules" OnSave="SaveToolsAsync" OnRestore='() => _restore = "tools"' />
+    </section>
+}
+
+<Modal Open="_restore is not null" Title="Ripristinare il testo di partenza?" OnClose="() => _restore = null">
+    <p class="muted">Le tue modifiche a <b>@(_restore == "chat" ? "le regole generali" : "le regole degli strumenti")</b> vengono buttate e Eren torna a usare il testo del file di partenza. Non si può annullare.</p>
+    <div class="modal-actions">
+        <button class="btn" @onclick="() => _restore = null">Annulla</button>
+        <button class="btn danger" @onclick="RestoreAsync">Ripristina</button>
+    </div>
+</Modal>
+
+@code {
+    private string _tab = "chat";
+    private string? _restore;
+    private readonly EditorState _chat = new();
+    private readonly EditorState _tools = new();
+
+    /// <summary>Il testo in modifica di una delle due schede, con ciò che è salvato e l'eventuale errore.</summary>
+    public sealed class EditorState
+    {
+        public string Saved { get; set; } = "";
+        public string Draft { get; set; } = "";
+        public bool Custom { get; set; }
+        public string? Error { get; set; }
+        public bool Busy { get; set; }
+        public bool Dirty => Draft.Trim() != Saved.Trim();
+    }
+
+    protected override void OnInitialized()
+    {
+        Load(_chat, Admin.ChatRules());
+        Load(_tools, Admin.ToolRules());
+    }
+
+    private static void Load(EditorState state, (string Text, bool Custom) current)
+    {
+        state.Saved = current.Text;
+        state.Draft = current.Text;
+        state.Custom = current.Custom;
+        state.Error = null;
+    }
+
+    private Task SaveChatAsync() => SaveAsync(_chat, Admin.SaveChatRulesAsync, () => Admin.ChatRules());
+
+    private Task SaveToolsAsync() => SaveAsync(_tools, Admin.SaveToolRulesAsync, () => Admin.ToolRules());
+
+    private async Task SaveAsync(EditorState state, Func<string, CancellationToken, Task<AdminResult>> save, Func<(string Text, bool Custom)> reload)
+    {
+        state.Busy = true;
+        var result = await save(state.Draft, CancellationToken.None);
+        state.Busy = false;
+        if (!result.Ok)
+        {
+            state.Error = result.Message; // il testo scritto resta lì: si corregge senza perderlo
+            return;
+        }
+        Load(state, reload());
+        Toast.Show(result);
+    }
+
+    private async Task RestoreAsync()
+    {
+        var which = _restore;
+        _restore = null;
+        if (which == "chat")
+        {
+            Toast.Show(await Admin.RestoreChatRulesAsync());
+            Load(_chat, Admin.ChatRules());
+        }
+        else if (which == "tools")
+        {
+            Toast.Show(await Admin.RestoreToolRulesAsync());
+            Load(_tools, Admin.ToolRules());
+        }
+    }
+}

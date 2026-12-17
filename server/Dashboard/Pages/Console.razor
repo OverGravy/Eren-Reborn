@@ -1,0 +1,259 @@
+@page "/console/{Source}"
+@using System.Collections.Concurrent
+@using System.Text.RegularExpressions
+@using Serilog.Events
+@implements IDisposable
+@inject LogBuffer Buffer
+@inject IServiceProvider Services
+@inject IJSRuntime JS
+@inject NavigationManager Nav
+
+<PageHeader Subtitle="@Subtitle">
+    <span class="live"><span class="dot @(_paused ? "warn" : "ok")"></span>@(_paused ? "In pausa" : "In diretta")</span>
+</PageHeader>
+
+<div class="console-wrap">
+    <div class="console-bar">
+        <div class="segmented" role="tablist" aria-label="Livello minimo">
+            <button class="@(_level == 0 ? "on" : "")" @onclick="() => _level = 0">Tutto</button>
+            <button class="@(_level == 1 ? "on" : "")" @onclick="() => _level = 1">Avvisi</button>
+            <button class="@(_level == 2 ? "on" : "")" @onclick="() => _level = 2">Errori</button>
+        </div>
+        <div class="search"><Icon Name="search" Size="17" /><input type="search" placeholder="Cerca nelle righe" @bind="_search" @bind:event="oninput" style="width:230px" /></div>
+        <span class="grow"></span>
+        <span class="muted small">@Fmt.Number(_lines.Count) righe</span>
+        <button class="btn" @onclick="TogglePause" title="@(_paused ? "Riprendi la diretta" : "Ferma la visualizzazione (le righe nuove non vanno perse)")">
+            <Icon Name="@(_paused ? "play" : "pause")" Size="17" />@(_paused ? (Waiting > 0 ? $"Riprendi ({Waiting} nuove)" : "Riprendi") : "Pausa")
+        </button>
+        <button class="btn @(_follow ? "primary" : "")" @onclick="ToggleFollowAsync" title="Scorre da sola fino all'ultima riga">Segui</button>
+        <button class="btn" @onclick="ClearView" title="Svuota la vista: i log veri (file) restano dove sono"><Icon Name="trash" Size="17" />Pulisci</button>
+    </div>
+
+    <div class="console" id="console" role="log">
+        @{ var shown = Visible(); }
+        @if (shown.Count == 0)
+        {
+            <div class="console-empty">@(_lines.Count == 0 ? EmptyText : "Nessuna riga corrisponde ai filtri.")</div>
+        }
+        @foreach (var line in shown)
+        {
+            <div class="log-line @line.Css" @key="line.Number">
+                <span class="time">@line.Time</span>
+                <span class="lvl">@line.Tag</span>
+                @if (_isBackend)
+                {
+                    <span class="src">@line.Source</span>
+                }
+                <span>@line.Text</span>
+            </div>
+            @if (line.Gap)
+            {
+                <div class="log-gap"></div>
+            }
+        }
+    </div>
+</div>
+
+@code {
+    private const int Capacity = LogBuffer.Capacity;
+
+    [Parameter] public string Source { get; set; } = "";
+
+    /// <summary>Una riga già pronta da mostrare (sia del backend sia del bridge).</summary>
+    private sealed record ConsoleLine(long Number, string Time, string Tag, string Css, int Rank, string Source, string Text, bool Gap);
+
+    private static readonly Regex BridgeLine = new(@"^(?<date>\d{4}-\d{2}-\d{2}) (?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)? (?<level>[A-Za-z]+):? (?<text>.*)$", RegexOptions.Compiled);
+
+    private readonly List<ConsoleLine> _lines = [];
+    private readonly ConcurrentQueue<LogLine> _incoming = new(); // backend: le righe arrivate dal sink, in attesa di essere mostrate
+    private CancellationTokenSource _stop = new();
+    private BridgeLogTail? _tail;
+    private string? _loaded;
+    private bool _isBackend;
+    private bool _paused;
+    private bool _follow = true;
+    private bool _scrollNext;
+    private int _level;
+    private string _search = "";
+    private long _bridgeCounter;
+    private int _lastRank;
+    private string _lastCss = "";
+    private string _lastTag = "";
+
+    private int Waiting => _isBackend ? _incoming.Count : 0;
+
+    private string Subtitle => _isBackend
+        ? "Le righe del backend, mentre accadono (le ultime 1000). Mai il testo dei messaggi: solo chat, strumenti ed esiti."
+        : "Le righe del bridge, lette dal suo file in logs/bridge/. Mostra a che punto è la connessione a WhatsApp.";
+
+    private string EmptyText => _isBackend
+        ? "Ancora nessuna riga."
+        : "Nessun log del bridge trovato. Avvialo con npm start: scrive in logs/bridge/.";
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (_loaded == Source) return;
+        if (Source is not ("backend" or "bridge"))
+        {
+            Nav.NavigateTo("console/backend", replace: true);
+            return;
+        }
+
+        Detach();
+        _stop = new CancellationTokenSource();
+        _loaded = Source;
+        _isBackend = Source == "backend";
+        _lines.Clear();
+        _incoming.Clear();
+        _paused = false;
+        _lastRank = 0;
+
+        if (_isBackend)
+        {
+            foreach (var line in Buffer.Snapshot())
+                _lines.Add(FromBackend(line));
+            Buffer.Added += OnAdded;
+        }
+        else
+        {
+            _tail = Services.GetRequiredService<BridgeLogTail>(); // uno nuovo: legge di nuovo le ultime righe da capo
+            await ReadBridgeAsync();
+        }
+        _scrollNext = true;
+        _ = LoopAsync(_stop.Token);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_scrollNext)
+        {
+            _scrollNext = false;
+            await JS.InvokeVoidAsync("eren.scrollToEnd", "console");
+        }
+    }
+
+    private void OnAdded(LogLine line) => _incoming.Enqueue(line);
+
+    private async Task LoopAsync(CancellationToken stopping)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stopping))
+            {
+                if (_paused) continue; // le righe restano in coda (backend) o nel file (bridge): niente va perso
+                var follow = _follow && await JS.InvokeAsync<bool>("eren.isNearBottom", stopping, "console");
+                var changed = _isBackend ? DrainBackend() : await ReadBridgeAsync();
+                if (!changed) continue;
+                _scrollNext = follow;
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or JSDisconnectedException)
+        {
+        }
+    }
+
+    private bool DrainBackend()
+    {
+        var any = false;
+        while (_incoming.TryDequeue(out var line))
+        {
+            _lines.Add(FromBackend(line));
+            any = true;
+        }
+        Trim();
+        return any;
+    }
+
+    private async Task<bool> ReadBridgeAsync()
+    {
+        var tail = _tail!;
+        var raw = await Task.Run(() => tail.ReadNew());
+        foreach (var text in raw)
+            _lines.Add(FromBridge(text));
+        Trim();
+        return raw.Count > 0;
+    }
+
+    private void Trim()
+    {
+        if (_lines.Count > Capacity)
+            _lines.RemoveRange(0, _lines.Count - Capacity);
+    }
+
+    private static ConsoleLine FromBackend(LogLine line)
+    {
+        var (tag, rank) = line.Level switch
+        {
+            LogEventLevel.Verbose => ("VRB", 0),
+            LogEventLevel.Debug => ("DBG", 0),
+            LogEventLevel.Information => ("INF", 0),
+            LogEventLevel.Warning => ("WRN", 1),
+            LogEventLevel.Error => ("ERR", 2),
+            _ => ("FTL", 2),
+        };
+        return new ConsoleLine(line.Number, RomeTime.ToRome(line.Time).ToString("HH:mm:ss"), tag, line.Level.ToString(), rank, line.Source, line.Message, line.EndsGroup);
+    }
+
+    // il bridge scrive «2026-12-17 21:00:00 INFO: testo»; una riga che non ha questa forma (un seguito, un'eccezione) continua la precedente
+    private ConsoleLine FromBridge(string text)
+    {
+        var number = ++_bridgeCounter;
+        var match = BridgeLine.Match(text);
+        if (!match.Success)
+            return new ConsoleLine(number, "", _lastTag, _lastCss + " plain", _lastRank, "", text, false);
+
+        var (tag, css, rank) = match.Groups["level"].Value.ToUpperInvariant() switch
+        {
+            "TRACE" => ("VRB", "Verbose", 0),
+            "DEBUG" => ("DBG", "Debug", 0),
+            "INFO" => ("INF", "Information", 0),
+            "WARN" => ("WRN", "Warning", 1),
+            "ERROR" => ("ERR", "Error", 2),
+            "FATAL" => ("FTL", "Fatal", 2),
+            _ => ("INF", "Information", 0),
+        };
+        (_lastTag, _lastCss, _lastRank) = (tag, css, rank);
+        return new ConsoleLine(number, match.Groups["time"].Value, tag, css, rank, "", match.Groups["text"].Value, false);
+    }
+
+    private List<ConsoleLine> Visible()
+    {
+        var term = _search.Trim();
+        if (_level == 0 && term.Length == 0)
+            return _lines;
+        return _lines.Where(l => l.Rank >= _level
+                              && (term.Length == 0 || l.Text.Contains(term, StringComparison.OrdinalIgnoreCase) || l.Source.Contains(term, StringComparison.OrdinalIgnoreCase)))
+                     .ToList();
+    }
+
+    private void TogglePause()
+    {
+        _paused = !_paused;
+        if (!_paused)
+            _scrollNext = _follow; // alla ripresa il ciclo mostra subito le righe arrivate nel frattempo
+    }
+
+    private async Task ToggleFollowAsync()
+    {
+        _follow = !_follow;
+        if (_follow)
+            await JS.InvokeVoidAsync("eren.scrollToEnd", "console");
+    }
+
+    private void ClearView()
+    {
+        _lines.Clear();
+        _incoming.Clear();
+    }
+
+    private void Detach()
+    {
+        Buffer.Added -= OnAdded;
+        _stop.Cancel();
+        _stop.Dispose();
+    }
+
+    public void Dispose() => Detach();
+}

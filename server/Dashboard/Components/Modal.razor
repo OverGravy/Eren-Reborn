@@ -1,0 +1,24 @@
+@* Una finestra al centro (oppure un pannello che esce da destra con Side). Si chiude cliccando fuori o sulla X. *@
+@if (Open)
+{
+    <div class="overlay @(Side ? "side" : "")" @onclick="CloseAsync">
+        <div class="@(Side ? "drawer" : "modal")" style="@(Width is null ? "" : $"width:min({Width}px,100%)")" @onclick:stopPropagation role="dialog" aria-modal="true">
+            <div class="row" style="justify-content:space-between;margin-bottom:16px">
+                <h2>@Title</h2>
+                <button class="btn icon ghost" @onclick="CloseAsync" aria-label="Chiudi"><Icon Name="close" /></button>
+            </div>
+            @ChildContent
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public bool Open { get; set; }
+    [Parameter] public bool Side { get; set; }
+    [Parameter] public int? Width { get; set; }
+    [Parameter] public string Title { get; set; } = "";
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+
+    private Task CloseAsync() => OnClose.InvokeAsync();
+}

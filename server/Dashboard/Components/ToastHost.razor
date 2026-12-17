@@ -1,0 +1,20 @@
+@implements IDisposable
+@inject Toasts Toast
+
+<div class="toasts" aria-live="polite">
+    @foreach (var toast in Toast.Items)
+    {
+        <div class="toast @(toast.Ok ? "ok" : "bad")" @key="toast.Id">
+            <span style="color:@(toast.Ok ? "var(--success)" : "var(--danger)")"><Icon Name="@(toast.Ok ? "check" : "alert")" /></span>
+            <span>@toast.Message</span>
+        </div>
+    }
+</div>
+
+@code {
+    protected override void OnInitialized() => Toast.Changed += OnChanged;
+
+    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
+
+    public void Dispose() => Toast.Changed -= OnChanged;
+}
